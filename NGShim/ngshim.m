@@ -15,20 +15,49 @@
 #import <Metal/Metal.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
-#include <dlfcn.h>
+#include <mach-o/dyld.h>
+#include <mach-o/loader.h>
 #include <string.h>
 
 static const char kUMDSuffix[] =
   "/AppleIntelTGLGraphicsMTLDriver.bundle/Contents/MacOS/AppleIntelTGLGraphicsMTLDriver";
 
+// The UMD's __TEXT range, found once: dladdr on every accessor call (CA
+// calls them for every render pass) cost WindowServer ~3% of each frame.
+static uintptr_t umdStart, umdEnd;
+
+static bool findUMD(void)
+{
+  for (uint32_t i = 0, n = _dyld_image_count(); i < n; i++)
+  {
+    const char * path = _dyld_get_image_name(i);
+    const size_t length = path ? strlen(path) : 0;
+    if (length < sizeof(kUMDSuffix) - 1 ||
+        strcmp(path + length - (sizeof(kUMDSuffix) - 1), kUMDSuffix))
+      continue;
+    const struct mach_header_64 * header =
+      (const struct mach_header_64 *)_dyld_get_image_header(i);
+    const struct load_command * lc = (const struct load_command *)(header + 1);
+    for (uint32_t c = 0; c < header->ncmds; c++)
+    {
+      if (lc->cmd == LC_SEGMENT_64 &&
+          !strcmp(((const struct segment_command_64 *)lc)->segname, "__TEXT"))
+      {
+        umdStart = (uintptr_t)header;
+        umdEnd   = umdStart + ((const struct segment_command_64 *)lc)->vmsize;
+        return true;
+      }
+      lc = (const struct load_command *)((const uint8_t *)lc + lc->cmdsize);
+    }
+  }
+  return false;
+}
+
 static bool fromUMD(const void * address)
 {
-  Dl_info info;
-  if (!dladdr(address, &info) || !info.dli_fname)
+  if (!umdEnd && !findUMD())
     return false;
-  const size_t length = strlen(info.dli_fname);
-  return length >= sizeof(kUMDSuffix) - 1 &&
-    !strcmp(info.dli_fname + length - (sizeof(kUMDSuffix) - 1), kUMDSuffix);
+  return (uintptr_t)address >= umdStart && (uintptr_t)address < umdEnd;
 }
 
 typedef const uint8_t * (*Accessor)(id, SEL);
