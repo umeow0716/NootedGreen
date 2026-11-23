@@ -105,8 +105,10 @@ KernelPatcher::KextInfo kexts[] {
     {"com.apple.iokit.IONDRVSupport", ndrvPaths, arrsize(ndrvPaths), {true}, {}, KernelPatcher::KextInfo::Unloaded},
 };
 
-constexpr uint32_t kRefreshHz = 144;
-constexpr uint64_t kPeriodNs = 1000000000ULL / kRefreshHz;
+// Display refresh; boot-arg ngrefresh=<Hz> (24-240), default 120: at 144 Hz a
+// ~6 ms WindowServer update misses the 6.94 ms budget and settles at 72 fps.
+uint32_t kRefreshHz = 120;
+uint64_t kPeriodNs = 1000000000ULL / 120;
 constexpr size_t kRefreshRateOffset = 8; // IODisplayModeInformation::refreshRate (16.16)
 constexpr size_t kShmemOffset = 0x90;    // IOFramebuffer's StdFBShmem_t (see handleVBL)
 constexpr size_t kVblTimeOffset = 0x40;  // StdFBShmem_t::vblTime
@@ -283,6 +285,11 @@ void maybeStart() {
 } // namespace
 
 void NDRVRefresh::init() {
+    uint32_t hz = 0;
+    if (PE_parse_boot_argn("ngrefresh", &hz, sizeof(hz)) && hz >= 24 && hz <= 240) {
+        kRefreshHz = hz;
+        kPeriodNs = 1000000000ULL / hz;
+    }
     lilu.onKextLoadForce(kexts, arrsize(kexts));
 }
 
