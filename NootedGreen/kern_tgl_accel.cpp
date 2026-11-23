@@ -113,6 +113,31 @@ static KernelPatcher::KextInfo kextIOPCIFamily {
 	KernelPatcher::KextInfo::Unloaded
 };
 
+// V403: IOAccelEventMachineFast2 drops the waiter's own channel when it
+// merges, copies or tests events and when it turns them into GPU semaphore
+// waits: natively a channel is one ring, so earlier work on it is ordered. On
+// the VF every context has its own ring and GuC runs them independently, so
+// two queues of one task on the same channel ran out of order: an MTLEvent
+// consumer read the producer's target before it was drawn (WindowServer
+// composited stale surfaces while scrolling; lgtools/synctest: 94% stale).
+// Keep the own channel; its wait goes to the producing context's private
+// stamp (V348) or the merged slot.
+static mach_vm_address_t gVfWriteEventBarrierOrg;
+static uint64_t vfWriteEventBarrierCommand(void *that, void *queue, void *event, void *barrier, int) {
+	return reinterpret_cast<uint64_t (*)(void *, void *, void *, void *, int)>(gVfWriteEventBarrierOrg)(
+		that, queue, event, barrier, -1);
+}
+static mach_vm_address_t gVfMergeEventExcludingOrg, gVfCopyEventExcludingOrg, gVfTestEventExcludingOrg;
+static uint64_t vfMergeEventExcluding(void *that, void *dst, void *src, int) {
+	return reinterpret_cast<uint64_t (*)(void *, void *, void *, int)>(gVfMergeEventExcludingOrg)(that, dst, src, -1);
+}
+static uint64_t vfCopyEventExcluding(void *that, void *dst, void *src, int) {
+	return reinterpret_cast<uint64_t (*)(void *, void *, void *, int)>(gVfCopyEventExcludingOrg)(that, dst, src, -1);
+}
+static uint64_t vfTestEventExcluding(void *that, void *event, int) {
+	return reinterpret_cast<uint64_t (*)(void *, void *, int)>(gVfTestEventExcludingOrg)(that, event, -1);
+}
+
 TglAccel *TglAccel::callback = nullptr;
 
 void TglAccel::init() {
@@ -320,6 +345,20 @@ bool TglAccel::processKext(KernelPatcher &patcher, size_t index, mach_vm_address
 		};
 		PANIC_COND(!patcher.solveMultiple(index, lifecycle, address, size),
 			"ngreen", "Cannot resolve native IOAccelerator lifecycle API");
+		{
+			KernelPatcher::RouteRequest eventRoutes[] = {
+				{"__ZN24IOAccelEventMachineFast224writeEventBarrierCommandEP17IOAccelEventQueueP12IOAccelEventP17vendevtBarrierReci",
+				 vfWriteEventBarrierCommand, gVfWriteEventBarrierOrg},
+				{"__ZN24IOAccelEventMachineFast219mergeEventExcludingEP12IOAccelEventS1_i",
+				 vfMergeEventExcluding, gVfMergeEventExcludingOrg},
+				{"__ZN24IOAccelEventMachineFast218copyEventExcludingEP12IOAccelEventS1_i",
+				 vfCopyEventExcluding, gVfCopyEventExcludingOrg},
+				{"__ZN24IOAccelEventMachineFast218testEventExcludingEP12IOAccelEventi",
+				 vfTestEventExcluding, gVfTestEventExcludingOrg},
+			};
+			SYSLOG("ngreen", "V403: own-channel event waits kept %d", patcher.routeMultiple(index, eventRoutes, address, size));
+			patcher.clearError();
+		}
 		KernelPatcher::RouteRequest callbackOwnerTeardown[] = {
 			{"__ZN22IOGraphicsAccelerator24stopEP9IOService",
 			 vfBaseAcceleratorStop, this->oVfBaseAcceleratorStop},

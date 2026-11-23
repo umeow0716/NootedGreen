@@ -1627,33 +1627,26 @@ void vfRedirectStamps(uint32_t id, volatile uint32_t *ring, uint32_t ringSize, u
 		const IOInterruptState saved = IOSimpleLockLockDisableInterrupt(gVfContextLock);
 		for (uint32_t w = 0; w < waitCount; w++) {
 			uint32_t producer = 0;
-			bool found = false, lost = false;
-			// The context that will write the awaited stamp; else, if nothing on
-			// the slot lost track of its stamps, the stamp is already complete
-			// and any context whose own stamp passed it can stand in.
-			for (uint32_t pass = 0; pass < 2 && !found && !(pass && lost); pass++)
-				for (uint32_t r = 0; r < gVfStampRedirectCount && !found; r++) {
-					auto &other = gVfContexts[gVfStampRedirects[r]];
-					if (!other.stampRedirected || other.stampBacking != entry.stampBacking ||
-					    other.stampIndex != waits[w].slot || !other.contextBacking)
-						continue;
-					if (!pass) {
-						lost |= other.pendingStampLost;
-						const uint32_t first = other.pendingStampCount ? other.pendingStamps[other.pendingStampHead] : 0;
-						const uint32_t last = other.pendingStampCount ?
-							other.pendingStamps[(other.pendingStampHead + other.pendingStampCount - 1) % kVfPendingStamps] : 0;
-						if (static_cast<int32_t>(waits[w].value - first) < 0 || static_cast<int32_t>(last - waits[w].value) < 0)
-							continue;
-						for (uint32_t q = 0; q < other.pendingStampCount && !found; q++)
-							found = other.pendingStamps[(other.pendingStampHead + q) % kVfPendingStamps] == waits[w].value;
-					} else {
-						auto *otherImage = getter(other.contextBacking);
-						found = otherImage && static_cast<int32_t>(*reinterpret_cast<volatile uint32_t *>(
-							otherImage + kVfPrivateStampOffset) - waits[w].value) >= 0;
-					}
-					if (found)
-						producer = (other.descriptorLo & ~0xFFFU) + kVfPrivateStampOffset;
-				}
+			bool found = false;
+			// The context that will write the awaited stamp. V403: no stand-in
+			// when no pending list holds it: another context's own stamp passing
+			// the value says nothing about the producer, so such a wait could
+			// pass before the producer ran. It stays on the shared slot, which
+			// the merge advances only past done work (on every stamp interrupt).
+			for (uint32_t r = 0; r < gVfStampRedirectCount && !found; r++) {
+				auto &other = gVfContexts[gVfStampRedirects[r]];
+				if (!other.stampRedirected || other.stampBacking != entry.stampBacking ||
+				    other.stampIndex != waits[w].slot || !other.contextBacking || !other.pendingStampCount)
+					continue;
+				const uint32_t first = other.pendingStamps[other.pendingStampHead];
+				const uint32_t last = other.pendingStamps[(other.pendingStampHead + other.pendingStampCount - 1) % kVfPendingStamps];
+				if (static_cast<int32_t>(waits[w].value - first) < 0 || static_cast<int32_t>(last - waits[w].value) < 0)
+					continue;
+				for (uint32_t q = 0; q < other.pendingStampCount && !found; q++)
+					found = other.pendingStamps[(other.pendingStampHead + q) % kVfPendingStamps] == waits[w].value;
+				if (found)
+					producer = (other.descriptorLo & ~0xFFFU) + kVfPrivateStampOffset;
+			}
 			waits[w].at |= found ? 0x80000000U : 0;
 			waits[w].slot |= producer & ~0xFFFU;
 			if (found) {
