@@ -555,6 +555,10 @@ namespace {
 				const uint32_t pitch = ((((ss[2] & 0x3FFF) + 1) * bpp) + 127) & ~127U;
 				const uint32_t dw3 = (ss[3] & ~0x3FFFFU) | (pitch - 1);
 				vfPpgttWrite(root, surfaceBase + (bt[e] & ~0x3FU) + 12, &dw3, 1);
+				if (gIclExp & 65536) { // EXPERIMENT: bind display surfaces linear
+					const uint32_t dw0 = ss[0] & ~(3U << 12);
+					vfPpgttWrite(root, surfaceBase + (bt[e] & ~0x3FU), &dw0, 1);
+				}
 				static uint32_t logs = 0;
 				if (logs++ < 4)
 					SYSLOG("ngreen", "ICLPITCH: op %04x bt[%u] ss %08x %08x %08x -> pitch %u", op, e, ss[0], ss[1], ss[2], pitch);
@@ -850,6 +854,14 @@ namespace {
 						return refuse("tessellation enabled", k);
 					if (!noop(k, cl))
 						return false;
+				} else if (op == 0x781F && cl == 6) {
+					// 3DSTATE_SBE: Apple's blit/clear paths leave Attribute Active
+					// Component Format at 0 (disabled); Gen12 then delivers no
+					// attribute setup and the PS reads stale GRFs (blits sampled
+					// clamp-to-edge garbage). Activate xyzw for every attribute.
+					if (((batch[k + 1] >> 22) & 0x3F) && !batch[k + 4] && !batch[k + 5] &&
+					    !(rewrite(k + 4, ~0U) && rewrite(k + 5, ~0U)))
+						return false;
 				} else if (op == 0x791E) { // 3D_MODE: Gen12 hashing bits differ
 					if (!noop(k, cl))
 						return false;
@@ -954,9 +966,22 @@ void vfIclDryRun(uint32_t id, uint64_t root, volatile uint32_t *ring, uint32_t r
 		}
 	}
 	for (uint32_t i = from / 4 % words, end = to / 4 % words, guard = 0; i != end && guard < 1024; i = (i + 1) & (words - 1), guard++) {
+		auto r = [&](uint32_t k) -> volatile uint32_t & { return ring[(i + k) & (words - 1)]; };
+		if (renderEngine && patch && ring[i] == 0x7a000004) {
+			// The ring's own PIPE_CONTROLs (end of a submission) need the Gen12
+			// tile cache / HDC flushes as well, or a copy engine job of the same
+			// command buffer reads render targets before they reach memory.
+			uint32_t d0 = r(0), d1 = r(1);
+			IclPatcher::pcFix(d0, d1);
+			if (d0 != r(0) || d1 != r(1)) {
+				r(0) = d0, r(1) = d1;
+				__asm__ volatile("clflush (%0)\n\tclflush (%1)\n\tmfence" :: "r"(&r(0)), "r"(&r(1)) : "memory");
+			}
+			i = (i + 5) & (words - 1), guard += 5;
+			continue;
+		}
 		if (ring[i] != 0x18800101)
 			continue;
-		auto r = [&](uint32_t k) -> volatile uint32_t & { return ring[(i + k) & (words - 1)]; };
 		const uint64_t bb = r(1) | (static_cast<uint64_t>(r(2) & 0xFFFF) << 32);
 		// A command buffer may chain segments with MI_BATCH_BUFFER_START (not
 		// second level); every segment is read (up to 64 KiB), walked to its

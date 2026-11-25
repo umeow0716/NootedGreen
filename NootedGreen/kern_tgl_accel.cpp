@@ -471,13 +471,13 @@ static mach_vm_address_t gOrgIclPpgttMap {}, gOrgIclPpgttRemap {}, gOrgIclPpgttD
 static mach_vm_address_t gOrgIclTexData {};
 static void vfIclTexData(void *resource, uint64_t *address, uint32_t *pitch) {
 	FunctionCast(vfIclTexData, gOrgIclTexData)(resource, address, pitch);
-	if (pitch && !*pitch && resource) {
+	if (pitch && (!*pitch || *pitch >= 0x10000) && resource) {
 		static uint32_t logs = 0;
 		if (logs++ < 24) {
 			auto *r = static_cast<const uint8_t *>(resource);
 			auto u32 = [r](uint32_t o) { return *reinterpret_cast<const uint32_t *>(r + o); };
-			SYSLOG("ngreen", "ICLTEX: pitch 0 res=%p type=%02x addr=%llx b0=%08x b4=%08x b8=%08x bc=%08x c0=%08x c4=%08x f8=%08x fc=%08x 194=%08x 1d4=%08x",
-			       resource, r[0x14], address ? static_cast<unsigned long long>(*address) : 0ULL, u32(0xb0), u32(0xb4), u32(0xb8), u32(0xbc),
+			SYSLOG("ngreen", "ICLTEX: pitch %x res=%p type=%02x addr=%llx b0=%08x b4=%08x b8=%08x bc=%08x c0=%08x c4=%08x f8=%08x fc=%08x 194=%08x 1d4=%08x",
+			       *pitch, resource, r[0x14], address ? static_cast<unsigned long long>(*address) : 0ULL, u32(0xb0), u32(0xb4), u32(0xb8), u32(0xbc),
 			       u32(0xc0), u32(0xc4), u32(0xf8), u32(0xfc), u32(0x194), u32(0x1d4));
 		}
 	}

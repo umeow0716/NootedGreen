@@ -394,6 +394,21 @@ uint32_t TglAccel::vfCreateUkContext(void *that, uint64_t owner, int priority) {
 	if (traceBootstrap)
 		SYSLOG("ngreen", "V248: mapped first VF proxy process backing GGTT=0x%llx",
 		       static_cast<unsigned long long>(backingGpu));
+	if (ngKext == NGKext::ICL && !gVfWaitPoolCpu) {
+		const size_t bytes = kVfWaitSlots * kVfWaitSlotDwords * 4;
+		auto *pool = reinterpret_cast<SharedFactory>(callback->vfSharedMappedBufferWithOptions)(task, bytes, 2, 0);
+		auto *cpu = pool ? reinterpret_cast<uint32_t *>(getVirtual(pool)) : nullptr;
+		const uint64_t gpu = pool ? getGpu(pool) : 0;
+		if (cpu && NGGgtt::mappedBacking(reinterpret_cast<uint64_t>(cpu), getMember<uint64_t>(pool, kVfMappedBufferLengthOffset),
+		                                bytes, gpu, gVfGGTTBase, gVfGGTTSize, kGucGgttTop)) {
+			bzero(cpu, bytes);
+			gVfWaitPoolGpu = gpu;
+			gVfWaitPoolCpu = cpu;
+			SYSLOG("ngreen", "ICLWAIT: cross-engine wait pool at GGTT 0x%llx", static_cast<unsigned long long>(gpu));
+		} else if (pool) {
+			pool->release();
+		}
+	}
 	if (!gVfRcsPrologue) {
 		auto *prologue = reinterpret_cast<SharedFactory>(
 			callback->vfSharedMappedBufferWithOptions)(task, PAGE_SIZE, 2, 0);

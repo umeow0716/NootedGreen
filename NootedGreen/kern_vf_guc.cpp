@@ -1517,6 +1517,81 @@ void vfMergeRedirectedStamps(bool dump) {
 				       c[i].busy, c[i].before, *c[i].shared, c[i].head, c[i].tail, c[i].state);
 }
 
+// ICL: Apple's driver orders the engines of one command buffer on the CPU
+// through the shared stamp slots, which the redirect merges late; a copy
+// engine job then ran before the render pass it reads (LG frames, IOSurface
+// readback). Make each submission wait on the GPU for the newest submitted
+// stamp of every other engine context of the same task: the ring's
+// CTX_CONTROL LRI right before the batch becomes a BB_START into a small
+// GGTT buffer [MI_SEMAPHORE_WAIT producer slot >= value]... + that LRI.
+uint32_t *gVfWaitPoolCpu;
+uint64_t gVfWaitPoolGpu;
+static uint32_t gVfWaitPoolNext;
+static uint32_t gVfCrossWaits;
+
+static void vfInsertCrossEngineWaits(uint32_t id, volatile uint32_t *ring, uint32_t words, uint32_t from, uint32_t to) {
+	auto &entry = gVfContexts[id];
+	struct { uint32_t address, value; } producers[kVfWaitMaxProducers];
+	uint32_t count = 0;
+	const IOInterruptState saved = IOSimpleLockLockDisableInterrupt(gVfContextLock);
+	for (uint32_t r = 0; r < gVfStampRedirectCount && count < kVfWaitMaxProducers; r++) {
+		const uint32_t other = gVfStampRedirects[r];
+		auto &o = gVfContexts[other];
+		if (other == id || !o.stampRedirected || o.task != entry.task || !o.descriptorLo)
+			continue;
+		uint32_t value;
+		if (o.pendingStamps && o.pendingStampCount)
+			value = o.pendingStamps[(o.pendingStampHead + o.pendingStampCount - 1) % kVfPendingStamps];
+		else if (o.pendingStampLost)
+			value = o.pendingStampLostUpTo;
+		else
+			continue;
+		producers[count++] = {(o.descriptorLo & ~0xFFFU) + kVfPrivateStampOffset, value};
+	}
+	IOSimpleLockUnlockEnableInterrupt(gVfContextLock, saved);
+	if (vfIclDumpWanted()) {
+		uint32_t same = 0;
+		for (uint32_t r = 0; r < gVfStampRedirectCount; r++)
+			same += gVfContexts[gVfStampRedirects[r]].task == entry.task;
+		SYSLOG("ngreen", "ICLWAIT: id=%u class=%u task=%p redirected same-task=%u producers=%u first %x>=%x", id, entry.engineClass,
+		       entry.task, same, count, count ? producers[0].address : 0, count ? producers[0].value : 0);
+	}
+	if (!count)
+		return;
+	for (uint32_t i = from / 4 % words, end = to / 4 % words, guard = 0; i != end && guard < 1024; i = (i + 1) & (words - 1), guard++) {
+		auto w = [&](uint32_t k) -> volatile uint32_t & { return ring[(i + k) & (words - 1)]; };
+		if (w(0) != 0x11000001 || (w(1) & 0xFFF) != 0x244 || w(2) != 0x00080008)
+			continue;
+		const uint32_t slot = __atomic_fetch_add(&gVfWaitPoolNext, 1, __ATOMIC_RELAXED) % kVfWaitSlots;
+		volatile uint32_t *b = gVfWaitPoolCpu + slot * kVfWaitSlotDwords;
+		uint32_t n = 0;
+		for (uint32_t p = 0; p < count; p++) {
+			b[n++] = 0x0E409002; // MI_SEMAPHORE_WAIT GGTT, poll, SAD >= SDD
+			b[n++] = producers[p].value;
+			b[n++] = producers[p].address;
+			b[n++] = 0;
+		}
+		b[n++] = w(0);
+		b[n++] = w(1);
+		b[n++] = w(2);
+		b[n++] = 0x05000000; // MI_BATCH_BUFFER_END
+		for (uint32_t k = 0; k < n; k += 16)
+			__asm__ volatile("clflush (%0)" :: "r"(&b[k]) : "memory");
+		__asm__ volatile("mfence" ::: "memory");
+		const uint64_t gpu = gVfWaitPoolGpu + slot * kVfWaitSlotDwords * 4ULL;
+		w(1) = static_cast<uint32_t>(gpu);
+		w(2) = static_cast<uint32_t>(gpu >> 32);
+		w(0) = 0x18800001; // MI_BATCH_BUFFER_START, GGTT
+		for (uint32_t k = 0; k < 3; k++)
+			__asm__ volatile("clflush (%0)" :: "r"(&w(k)) : "memory");
+		__asm__ volatile("mfence" ::: "memory");
+		if (gVfCrossWaits++ < 8)
+			SYSLOG("ngreen", "ICLWAIT: id=%u class=%u waits on %u producers (first %x >= %x)", id, entry.engineClass, count,
+			       producers[0].address, producers[0].value);
+		return;
+	}
+}
+
 // Redirect the stamp stores (MI_FLUSH_DW or PIPE_CONTROL post-sync writes to
 // the context's shared stamp slot) of newly written ring commands.
 void vfRedirectStamps(uint32_t id, volatile uint32_t *ring, uint32_t ringSize, uint32_t from, uint32_t to,
@@ -1676,6 +1751,8 @@ void vfRedirectStamps(uint32_t id, volatile uint32_t *ring, uint32_t ringSize, u
 			SYSLOG("ngreen", "V348: id=%u waits slot %u >= %x -> %s 0x%x", id, waits[w].slot & 0xFFFU, waits[w].value,
 			       (waits[w].at & 0x80000000U) ? "producer" : "shared", waits[w].slot & ~0xFFFU);
 	}
+	if (ngKext == NGKext::ICL && gVfWaitPoolCpu && checkKernelArgument("-ngiclcross"))
+		vfInsertCrossEngineWaits(id, ring, words, from, to);
 }
 
 // V330: after GuC resets a hung context nothing completes its submitted
