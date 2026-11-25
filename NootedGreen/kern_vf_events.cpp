@@ -33,11 +33,10 @@ void vfDumpResetContext(uint32_t id, mach_vm_address_t getterAddress) {
 	}
 	// The batch being executed: translate BB_ADDR through the context's PPGTT
 	// and dump the commands around it.
-	uint64_t root = 0, bb = 0;
+	const uint64_t root = vfLrcPpgttRoot(regs);
+	uint64_t bb = 0;
 	for (uint32_t i = 0; i + 1 < 0x100; i++) {
-		if ((regs[i] & 0xFFF) == 0x270 && (regs[i] >> 12)) root |= regs[i + 1];
-		else if ((regs[i] & 0xFFF) == 0x274 && (regs[i] >> 12)) root |= static_cast<uint64_t>(regs[i + 1]) << 32;
-		else if ((regs[i] & 0xFFF) == 0x140 && (regs[i] >> 12)) bb |= regs[i + 1];
+		if ((regs[i] & 0xFFF) == 0x140 && (regs[i] >> 12)) bb |= regs[i + 1];
 		else if ((regs[i] & 0xFFF) == 0x168 && (regs[i] >> 12)) bb |= static_cast<uint64_t>(regs[i + 1] & 0xFFFF) << 32;
 	}
 	// GuC does not save a reset context, so BB_ADDR may be stale. List the

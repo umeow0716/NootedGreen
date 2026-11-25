@@ -622,6 +622,26 @@ void vfDumpResetContext(uint32_t id, mach_vm_address_t getterAddress);
 void vfWakeVideoBatch(uint64_t root, volatile uint32_t *ring, uint32_t ringSize, uint32_t from, uint32_t to);
 void vfIclDryRun(uint32_t id, uint64_t root, volatile uint32_t *ring, uint32_t ringSize, uint32_t from, uint32_t to, bool renderEngine);
 void vfIclRegisterSysctl();
+// PPGTT root (PDP0) from a logical ring context's register state: walk its
+// MI_LOAD_REGISTER_IMM blocks (offsets are engine relative).
+static inline uint64_t vfLrcPpgttRoot(volatile uint32_t *regs) {
+	uint64_t lo = 0, hi = 0;
+	bool seen = false;
+	for (uint32_t i = 0; regs && i < 0x100;) {
+		if ((regs[i] & 0xFF000000) != 0x11000000) {
+			i++;
+			continue;
+		}
+		const uint32_t n = (regs[i] & 0xFF) + 1;
+		for (uint32_t k = i + 1; k + 1 <= i + n && k + 1 < 0x100; k += 2) {
+			if ((regs[k] & 0xFFF) == 0x270) lo = regs[k + 1], seen = true;
+			else if ((regs[k] & 0xFFF) == 0x274) hi = regs[k + 1];
+		}
+		i += n + 1;
+	}
+	return seen ? (hi << 32 | lo) : 0;
+}
+extern char gIclKernelStatus[96];
 bool vfIclDumpWanted();
 void vfIclProbeBatch(uint32_t id, uint64_t root, uint64_t bb);
 

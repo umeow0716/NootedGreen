@@ -1891,11 +1891,7 @@ bool TglAccel::vfSubmitWorkItem(void *that, unsigned int legacyContextId,
 		auto getter = reinterpret_cast<uint8_t *(*)(void *)>(callback->vfSharedMappedBufferGetVirtualAddress);
 		auto *image = getter(gVfContexts[slot].contextBacking);
 		auto *regs = image ? reinterpret_cast<volatile uint32_t *>(image + 0x1000) : nullptr;
-		uint64_t root = 0;
-		for (uint32_t i = 0; regs && i + 1 < 0x100; i++) {
-			if ((regs[i] & 0xFFF) == 0x270 && (regs[i] >> 12)) root |= regs[i + 1];
-			else if ((regs[i] & 0xFFF) == 0x274 && (regs[i] >> 12)) root |= static_cast<uint64_t>(regs[i + 1]) << 32;
-		}
+		const uint64_t root = vfLrcPpgttRoot(regs);
 		vfWakeVideoBatch(root & 0x7FFFFFF000ULL, reinterpret_cast<volatile uint32_t *>(getter(ringBacking)), ringSize,
 		                 previousRingTail, ringTail);
 	}
@@ -1903,10 +1899,15 @@ bool TglAccel::vfSubmitWorkItem(void *that, unsigned int legacyContextId,
 		auto getter = reinterpret_cast<uint8_t *(*)(void *)>(callback->vfSharedMappedBufferGetVirtualAddress);
 		auto *image = getter(gVfContexts[slot].contextBacking);
 		auto *regs = image ? reinterpret_cast<volatile uint32_t *>(image + 0x1000) : nullptr;
-		uint64_t root = 0;
-		for (uint32_t i = 0; regs && i + 1 < 0x100; i++) {
-			if ((regs[i] & 0xFFF) == 0x270 && (regs[i] >> 12)) root |= regs[i + 1];
-			else if ((regs[i] & 0xFFF) == 0x274 && (regs[i] >> 12)) root |= static_cast<uint64_t>(regs[i + 1]) << 32;
+		const uint64_t root = vfLrcPpgttRoot(regs);
+		static uint32_t rootLogs = 0;
+		if (regs && (!root || (root & 0xFFF)) && rootLogs < 6) {
+			rootLogs++;
+			SYSLOG("ngreen", "ICLROOT: slot=%u class=%u hw=%u root=%llx", static_cast<uint32_t>(slot), gVfContexts[slot].engineClass,
+			       static_cast<uint32_t>(hwCsType), static_cast<unsigned long long>(root));
+			for (uint32_t i = 0; i < 0x60; i += 8)
+				SYSLOG("ngreen", "ICLROOT: +%03x: %08x %08x %08x %08x %08x %08x %08x %08x", i * 4, regs[i], regs[i + 1], regs[i + 2],
+				       regs[i + 3], regs[i + 4], regs[i + 5], regs[i + 6], regs[i + 7]);
 		}
 		vfIclDryRun(static_cast<uint32_t>(slot), root & 0x7FFFFFF000ULL,
 		            reinterpret_cast<volatile uint32_t *>(getter(ringBacking)), ringSize, previousRingTail, ringTail,
@@ -1921,11 +1922,7 @@ bool TglAccel::vfSubmitWorkItem(void *that, unsigned int legacyContextId,
 			// Debug: unmapped addresses in a new render context's first batches.
 			auto *img = gVfContexts[slot].contextBacking ? getter(gVfContexts[slot].contextBacking) : nullptr;
 			auto *regs = img ? reinterpret_cast<volatile uint32_t *>(img + 0x1000) : nullptr;
-			uint64_t root = 0;
-			for (uint32_t i = 0; regs && i + 1 < 0x100; i++) {
-				if (regs[i] == 0x2270) root |= regs[i + 1];
-				else if (regs[i] == 0x2274) root |= static_cast<uint64_t>(regs[i + 1]) << 32;
-			}
+			const uint64_t root = vfLrcPpgttRoot(regs);
 			auto *r = reinterpret_cast<volatile uint32_t *>(getter(ringBacking));
 			const uint32_t words = ringSize / 4, mask = words - 1;
 			for (uint32_t i = previousRingTail / 4 & mask, guard = 0; r && root && words && !(words & mask) && i != (ringTail / 4 & mask) && guard < 1024;
@@ -1950,11 +1947,7 @@ bool TglAccel::vfSubmitWorkItem(void *that, unsigned int legacyContextId,
 			if (catProbes++ < 4 && ce.contextBacking && ce.ringBacking) {
 				auto *img = getter(ce.contextBacking);
 				auto *regs = img ? reinterpret_cast<volatile uint32_t *>(img + 0x1000) : nullptr;
-				uint64_t root = 0;
-				for (uint32_t i = 0; regs && i + 1 < 0x100; i++) {
-					if (regs[i] == 0x2270) root |= regs[i + 1];
-					else if (regs[i] == 0x2274) root |= static_cast<uint64_t>(regs[i + 1]) << 32;
-				}
+				const uint64_t root = vfLrcPpgttRoot(regs);
 				auto *r = reinterpret_cast<volatile uint32_t *>(getter(ce.ringBacking));
 				const uint32_t bytes = static_cast<uint32_t>(getMember<uint64_t>(ce.ringBacking, kVfMappedBufferLengthOffset));
 				SYSLOG("ngreen", "ICLPROBE: CAT id=%u probing ring (%u bytes) head=%x tail=%x", cat, bytes,
@@ -1985,11 +1978,7 @@ bool TglAccel::vfSubmitWorkItem(void *that, unsigned int legacyContextId,
 				// Probe every user batch the ring holds.
 				auto *img = gVfContexts[slot].contextBacking ? getter(gVfContexts[slot].contextBacking) : nullptr;
 				auto *regs = img ? reinterpret_cast<volatile uint32_t *>(img + 0x1000) : nullptr;
-				uint64_t root = 0;
-				for (uint32_t i = 0; regs && i + 1 < 0x100; i++) {
-					if (regs[i] == 0x2270) root |= regs[i + 1];
-					else if (regs[i] == 0x2274) root |= static_cast<uint64_t>(regs[i + 1]) << 32;
-				}
+				const uint64_t root = vfLrcPpgttRoot(regs);
 				auto *r = reinterpret_cast<volatile uint32_t *>(getter(ringBacking));
 				const uint32_t words = ringSize / 4;
 				for (uint32_t i = 0, probes = 0; r && root && i < words && i < ringTail / 4 && probes < 3; i++)

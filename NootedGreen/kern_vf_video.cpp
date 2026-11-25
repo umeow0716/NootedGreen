@@ -214,6 +214,8 @@ namespace {
 	char gIclExpProc[32];
 	SYSCTL_INT(_debug, OID_AUTO, ngicl_exp, CTLFLAG_RW | CTLFLAG_LOCKED, &gIclExp, 0, "");
 	SYSCTL_STRING(_debug, OID_AUTO, ngicl_expproc, CTLFLAG_RW | CTLFLAG_LOCKED, gIclExpProc, sizeof(gIclExpProc), "");
+	// debug.ngicl_kernels: result of the built-in kernel replacement.
+	SYSCTL_STRING(_debug, OID_AUTO, ngicl_kernels, CTLFLAG_RD | CTLFLAG_LOCKED, gIclKernelStatus, sizeof(gIclKernelStatus), "");
 
 	// Table entry for a kernel image (Gen11 original or already rewritten);
 	// translated tells which.
@@ -277,6 +279,7 @@ void vfIclRegisterSysctl() {
 		sysctl_register_oid(&sysctl__debug_ngicl_exp);
 		sysctl_register_oid(&sysctl__debug_ngicl_expproc);
 		sysctl_register_oid(&sysctl__debug_ngicl_noopmask);
+		sysctl_register_oid(&sysctl__debug_ngicl_kernels);
 		// ngicldump=<proc>: dump that process's first batches from boot.
 		if (PE_parse_boot_argn("ngicldump", gIclDumpProc, sizeof(gIclDumpProc)))
 			gIclDumpBoot = 48;
@@ -587,9 +590,11 @@ namespace {
 			}
 			static uint32_t logs = 0;
 			logs++;
+			char self[24] {};
+			proc_selfname(self, sizeof(self));
 			if (logs < 16 || !(logs & (logs - 1)))
-				SYSLOG("ngreen", "ICLRUN: ctx=%u batch %llx +%x %08x: kernel %llx untranslated (%08x %08x %08x %08x) (#%u)", id,
-				       static_cast<unsigned long long>(bb), at * 4, batch[at], static_cast<unsigned long long>(va), kernel[0], kernel[1],
+				SYSLOG("ngreen", "ICLRUN: ctx=%u (%s) batch %llx +%x %08x: kernel %llx untranslated (%08x %08x %08x %08x) (#%u)", id,
+				       self, static_cast<unsigned long long>(bb), at * 4, batch[at], static_cast<unsigned long long>(va), kernel[0], kernel[1],
 				       kernel[2], kernel[3], logs);
 			return false;
 		}
@@ -603,7 +608,9 @@ namespace {
 				if (!renderEngine && (dw >> 29) != 0) {
 					// Copy engine: MI commands plus XY_FAST_COPY_BLT and XY_SRC_COPY_BLT,
 					// whose Gen9-12 encodings are unchanged (render compression is off).
-					if ((dw >> 29) != 2 || (((dw >> 22) & 0x7F) != 0x42 && ((dw >> 22) & 0x7F) != 0x53))
+					// XY_COLOR_BLT (0x50) is unchanged as well.
+					const uint32_t bop = (dw >> 22) & 0x7F;
+					if ((dw >> 29) != 2 || (bop != 0x42 && bop != 0x53 && bop != 0x50))
 						return refuse("unsupported command on a non-render engine", k);
 					blits++;
 					k += cl;
@@ -1018,6 +1025,13 @@ void vfIclDryRun(uint32_t id, uint64_t root, volatile uint32_t *ring, uint32_t r
 					proc_selfname(self, sizeof(self));
 					SYSLOG("ngreen", "ICLDRY: ctx=%u (%s) batch %llx +%x %08x %s (#%u)", id, self, static_cast<unsigned long long>(seg),
 					       len * 4, len < have ? batch[len] : 0, unknown ? "has an unknown command" : "has no BB_END in 256 KB", odd);
+					if (!have) {
+						uint64_t chain[4] {};
+						vfPpgttLeaf(root, seg, chain);
+						SYSLOG("ngreen", "ICLDRY: ctx=%u batch %llx unreadable: chain %llx %llx %llx %llx", id, static_cast<unsigned long long>(seg),
+						       static_cast<unsigned long long>(chain[0]), static_cast<unsigned long long>(chain[1]),
+						       static_cast<unsigned long long>(chain[2]), static_cast<unsigned long long>(chain[3]));
+					}
 				}
 				break;
 			}

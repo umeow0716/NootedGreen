@@ -61,6 +61,17 @@
 // The unlinked hashed entry (48 bytes) is left allocated.
 #include "kern_vf_internal.hpp"
 #include "kern_icl_patches.hpp"
+char gIclKernelStatus[96] = "not run";
+namespace {
+	struct IclKextKernel {
+		const char *symbol;
+		size_t size;
+		uint64_t g11Head;
+		const uint8_t *g12;
+		size_t g12Size;
+	};
+#include "kern_icl_kernels.inc"
+}
 
 // TGL FB — com.xxxxx (loaded from /Library/Extensions/)
 static const char *pathsTGLFB[] = {
@@ -305,6 +316,34 @@ static bool ngApplyIclPatches(KernelPatcher &patcher, size_t index, mach_vm_addr
 			return false;
 		}
 	}
+	// The kext's own Blit3D/Resolve3D pixel shaders are Gen11 ISA: replace
+	// them with their Gen12 translations (same offsets, zero padded).
+	uint32_t kernels = 0, failed = 0;
+	char fail[64] {};
+	for (const auto &k : kIclKextKernels) {
+		auto *dst = reinterpret_cast<uint8_t *>(patcher.solveSymbol(index, k.symbol, address, size));
+		patcher.clearError();
+		uint64_t head = 0;
+		if (dst)
+			memcpy(&head, dst, sizeof(head));
+		if (!dst || head != k.g11Head || k.g12Size > k.size) {
+			SYSLOG("ngreen", "ICL: kernel %s not replaced", k.symbol);
+			if (!failed)
+				snprintf(fail, sizeof(fail), "%s %s %llx", dst ? "head" : "nosym", k.symbol + 4, head);
+			failed++;
+			continue;
+		}
+		if (MachInfo::setKernelWriting(true, KernelPatcher::kernelWriteLock) != KERN_SUCCESS) {
+			snprintf(fail, sizeof(fail), "kernel writing");
+			break;
+		}
+		memset(dst, 0, k.size);
+		memcpy(dst, k.g12, k.g12Size);
+		MachInfo::setKernelWriting(false, KernelPatcher::kernelWriteLock);
+		kernels++;
+	}
+	SYSLOG("ngreen", "ICL: %u/%zu built-in kernels translated", kernels, arrsize(kIclKextKernels));
+	snprintf(gIclKernelStatus, sizeof(gIclKernelStatus), "%u/%zu %s", kernels, arrsize(kIclKextKernels), fail);
 	SYSLOG("ngreen", "ICL: applied %zu payload patches (fuses slice=%x dss=%x eu=%x media=%x)", arrsize(patches),
 	       gVfRuntimeRegisters.sliceEnable & 0xFFU, gVfTopology.geometryDssMask, gVfRuntimeRegisters.euDisable & 0xFFU,
 	       gVfRuntimeRegisters.veboxVdboxDisable);
