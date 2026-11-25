@@ -2,6 +2,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "kern_unaligned.hpp"
+#include "kern_layout.hpp"
 
 namespace NGContextDescriptor {
 struct Value {
@@ -51,10 +52,10 @@ struct Media12Engine {
     uint8_t hwCsType;
 };
 
-// Tahoe's six IGHwCsType jump-table entries and the corresponding Gen11
+// IGHwCsType numbering of each kext (its kIGHwCsDesc table) and the Gen11+
 // descriptor fields. The admitted VF platform has VCS0 and VCS2, not VCS1;
 // OTHER class and arbitrary 32-bit engine-mask instances are not real engines.
-constexpr Media12Engine media12Engines[] = {
+constexpr Media12Engine tglEngines[] = {
     {0, 0, 0, 0}, // RCS0
     {5, 0, 4, 1}, // CCS0
     {3, 0, 3, 2}, // BCS0
@@ -62,8 +63,21 @@ constexpr Media12Engine media12Engines[] = {
     {1, 2, 1, 4}, // VCS2
     {2, 0, 2, 5}, // VECS0
 };
-constexpr size_t media12EngineCount =
-    sizeof(media12Engines) / sizeof(media12Engines[0]);
+constexpr Media12Engine iclEngines[] = {
+    {0, 0, 0, 0}, // RCS0
+    {1, 0, 1, 1}, // VCS0
+    {3, 0, 3, 2}, // BCS0
+    {2, 0, 2, 3}, // VECS0
+    {1, 2, 1, 4}, // VCS2
+};
+inline const Media12Engine *engines(size_t &count) {
+    if (ngKext == NGKext::ICL) {
+        count = sizeof(iclEngines) / sizeof(iclEngines[0]);
+        return iclEngines;
+    }
+    count = sizeof(tglEngines) / sizeof(tglEngines[0]);
+    return tglEngines;
+}
 constexpr uint8_t invalidHwCsType = 0xFFU;
 
 // The pinned native descriptor is a packed member at context+0x89.
@@ -77,11 +91,13 @@ inline Value read(const void *descriptor) {
 
 inline bool validPersistentLow(uint32_t low)
 {
+    // The Gen11 (ICL) kext has no priority field and leaves bits 10:9 zero.
     const uint32_t flags = low & ~addressMask;
     return (low & addressMask) != 0 &&
         (flags & ~persistentFlagMask) == 0 &&
         (flags & valid) != 0 &&
-        (flags & priorityMask) == normalPriority;
+        ((flags & priorityMask) == normalPriority ||
+         (ngKext == NGKext::ICL && (flags & priorityMask) == 0));
 }
 
 inline uint8_t mapEngineClass(uint32_t rawClass)
@@ -94,19 +110,22 @@ inline uint8_t mapEngineClass(uint32_t rawClass)
 
 inline uint8_t media12HwCsType(uint32_t rawClass, uint32_t instance)
 {
-    for (size_t i = 0; i < media12EngineCount; ++i) {
-        if (media12Engines[i].rawClass == rawClass &&
-            media12Engines[i].instance == instance)
-            return media12Engines[i].hwCsType;
+    size_t count;
+    const auto *table = engines(count);
+    for (size_t i = 0; i < count; ++i) {
+        if (table[i].rawClass == rawClass && table[i].instance == instance)
+            return table[i].hwCsType;
     }
     return invalidHwCsType;
 }
 
 inline bool validMedia12GucEngine(uint32_t gucClass, uint32_t engineMask)
 {
-    for (size_t i = 0; i < media12EngineCount; ++i) {
-        if (media12Engines[i].gucClass == gucClass &&
-            engineMask == (1U << media12Engines[i].instance))
+    size_t count;
+    const auto *table = engines(count);
+    for (size_t i = 0; i < count; ++i) {
+        if (table[i].gucClass == gucClass &&
+            engineMask == (1U << table[i].instance))
             return true;
     }
     return false;
@@ -146,7 +165,9 @@ inline uint32_t gucHwlrca(Value descriptor)
     // GuC v70 keeps the LRCA from registration and later schedule actions do
     // not carry a descriptor.  Preserve Apple's proven fields and materialize
     // the first-submit FORCE_RESTORE that its legacy path adds transiently.
-    return descriptor.low | forceRestore;
+    // Gen12 normal priority, as the TGL kext sets it (ICL leaves it zero).
+    const uint32_t low = (descriptor.low & priorityMask) ? descriptor.low : descriptor.low | normalPriority;
+    return low | forceRestore;
 }
 
 inline bool validGucHwlrca(uint32_t low, uint32_t high)

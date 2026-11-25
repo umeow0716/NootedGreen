@@ -1,6 +1,7 @@
 //  Copyright © 2026 Stezza @ inc. Licensed under the Thou Shalt Not Profit License version 1.0. See LICENSE for
 //  details.
 #include "kern_vf_internal.hpp"
+#include "kern_layout.hpp"
 
 void vfDumpResetContext(uint32_t id, mach_vm_address_t getterAddress) {
 	if (!gVfContexts || id >= gVfContextCapacity || !getterAddress)
@@ -278,9 +279,9 @@ bool TglAccel::vfCtbGucToHostAction(void *that, uint32_t *message) {
 	// Apple's consumer masks length to five bits and trusts descriptor size.
 	// Its software-interrupt caller supplies only 32 dwords of stack space.
 	// Validate the modern frame before copying, with a fixed allocation bound.
-	auto *lock = getMember<IOLock *>(that, 0x20);
-	auto *descriptor = getMember<volatile uint32_t *>(that, 0x58);
-	auto *buffer = getMember<volatile uint32_t *>(that, 0x60);
+	auto *lock = getMember<IOLock *>(that, NG_OFF(IGHardwareGuCCTBuffer, 0x20));
+	auto *descriptor = getMember<volatile uint32_t *>(that, NG_OFF(IGHardwareGuCCTBuffer, 0x58));
+	auto *buffer = getMember<volatile uint32_t *>(that, NG_OFF(IGHardwareGuCCTBuffer, 0x60));
 	if (!lock || !vfValidG2HMapping(descriptor, buffer)) {
 		vfMarkProtocolFault("G2H CTB mapping mismatch");
 		return false;
@@ -353,8 +354,21 @@ bool TglAccel::vfCtbGucToHostAction(void *that, uint32_t *message) {
 	// V331: memory CAT error (a context's page fault). i915 only logs it; the
 	// GuC reset notification for the faulting context follows and is handled.
 	if (action == 0x6000U && length >= 2) {
-		SYSLOG("ngreen", "V331: GuC memory CAT error for context id=%u", message[2]);
-		vfDumpPpgttRanges("GuC memory CAT error", 2000);
+		static uint32_t catTotal = 0;
+		catTotal++;
+		if (catTotal <= 64)
+			SYSLOG("ngreen", "V331: GuC memory CAT error for context id=%u", message[2]);
+		gVfCatContext = message[2]; // walked at the next submission (thread context)
+		if (catTotal <= 4)
+			vfDumpPpgttRanges("GuC memory CAT error", 2000);
+		// V404: CATs escalated to a host GuC rcs0 engine-reset failure (whole
+		// host hung, 2026-11-24) even when spread out: 25 CATs in 10 s, each
+		// burst followed by a GuC context reset and the context faulting again.
+		// Stop new work after the first burst; retirement traffic stays usable.
+		if (catTotal >= 4 && OSCompareAndSwap(0, 1, &gVfSubmissionStopped)) {
+			OSSynchronizeIO();
+			SYSLOG("ngreen", "V404: CAT circuit breaker: stopped VF submission after %u CATs", catTotal);
+		}
 		return true;
 	}
 	if (!event.valid()) {
@@ -525,7 +539,7 @@ void TglAccel::vfRequestEnableCallback(void *that, OSObject *requestor,
 	// such late callbacks synchronously, matching the already-enabled state and
 	// avoiding an orphan list entry/retain. Before enable, preserve the native
 	// list ownership and ordering unchanged.
-	if (getMember<uint8_t>(that, 0x8A8) != 0) {
+	if (getMember<uint8_t>(that, NG_OFF(IGInterruptBridge, 0x8A8)) != 0) {
 		action(requestor);
 		static uint32_t immediateCallbackLogs = 0;
 		if (immediateCallbackLogs++ < 16)
@@ -547,7 +561,7 @@ bool TglAccel::vfDrainGuCToHost(void *that, IOInterruptEventSource *source,
 	VfIrqCallbackGuard irqGuard;
 	if (!irqGuard || !gVfCtbCpuBase || gVfCtbStopped)
 		return false;
-	auto *ctb = getMember<void *>(that, 0xA10);
+	auto *ctb = getMember<void *>(that, NG_OFF(IGHardwareGuC, 0xA10));
 	if (!ctb || !callback->vfCtbSoftwareInterrupt) {
 		vfMarkProtocolFault("missing VF software CTB dispatcher");
 		return false;

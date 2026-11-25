@@ -1,6 +1,7 @@
 //  Copyright © 2026 Stezza @ inc. Licensed under the Thou Shalt Not Profit License version 1.0. See LICENSE for
 //  details.
 #include "kern_vf_internal.hpp"
+#include "kern_layout.hpp"
 
 constexpr uint32_t kGen11SoftScratch0 = 0x190240;
 constexpr uint32_t kGen11GucHostInterrupt = 0x1901f0;
@@ -357,16 +358,16 @@ bool vfLegacyProxyPoolValid(void *that, mach_vm_address_t getter,
 	                               uint32_t *usedOut,
 	                               uint32_t *countOut) {
 	if (!that || !getter ||
-	    !getMember<IOLock *>(that, 0x40) || !getMember<void *>(that, 0x50))
+	    !getMember<IOLock *>(that, NG_OFF(IGHardwareGuCCTBuffer, 0x40)) || !getMember<void *>(that, NG_OFF(IGHardwareGuCCTBuffer, 0x50)))
 		return false;
-	auto *backing = getMember<void *>(that, 0x68);
+	auto *backing = getMember<void *>(that, NG_OFF(IGHardwareGuCCTBuffer, 0x68));
 	if (!backing)
 		return false;
 	using Getter = uint8_t *(*)(void *);
 	auto *pool = reinterpret_cast<Getter>(getter)(backing);
-	const uint32_t count = getMember<uint32_t>(that, 0x80);
-	const uint32_t used = getMember<uint32_t>(that, 0x84);
-	const uint32_t next = getMember<uint32_t>(that, 0x88);
+	const uint32_t count = getMember<uint32_t>(that, NG_OFF(IGHardwareGuCCTBuffer, 0x80));
+	const uint32_t used = getMember<uint32_t>(that, NG_OFF(IGHardwareGuCCTBuffer, 0x84));
+	const uint32_t next = getMember<uint32_t>(that, NG_OFF(IGHardwareGuCCTBuffer, 0x88));
 	if (!NGContextPool::validStorage(pool,
 	        getMember<uint64_t>(backing, kVfMappedBufferLengthOffset), count) ||
 	    used > count || (next >= count && next != NGContextPool::invalidId))
@@ -409,7 +410,12 @@ int32_t vfReserveContextLocked(uint32_t lrcaPage)
 		return -1;
 
 	const uint32_t start = vfContextHash(lrcaPage) % gVfContextCapacity;
-	int32_t tombstone = -1;
+	// The GuC ID is the hardware context ID. A new context at a freed
+	// context's LRCA under that context's ID has the same descriptor, so the
+	// engine, which may still hold the old context, lite-restores it and keeps
+	// the old process's page tables (CAT errors, then every later render
+	// context waits behind it). Prefer a slot that last held another LRCA.
+	int32_t tombstone = -1, sameLrca = -1;
 	for (uint32_t probe = 0; probe < gVfContextCapacity; probe++) {
 		const uint32_t slot = (start + probe) % gVfContextCapacity;
 		const auto state = gVfContexts[slot].state;
@@ -417,12 +423,18 @@ int32_t vfReserveContextLocked(uint32_t lrcaPage)
 		    !gVfContexts[slot].task && !gVfContexts[slot].contextBacking &&
 		    !gVfContexts[slot].ringBacking &&
 		    !gVfContexts[slot].stampBacking && !gVfContexts[slot].scratchBacking &&
-		    !gVfContexts[slot].submissionCoverage.owner && tombstone < 0)
-			tombstone = static_cast<int32_t>(slot);
+		    !gVfContexts[slot].submissionCoverage.owner) {
+			if (gVfContexts[slot].lrcaPage != lrcaPage) {
+				if (tombstone < 0)
+					tombstone = static_cast<int32_t>(slot);
+			} else if (sameLrca < 0) {
+				sameLrca = static_cast<int32_t>(slot);
+			}
+		}
 		if (state == kVfGucContextEmpty)
 			return tombstone >= 0 ? tombstone : static_cast<int32_t>(slot);
 	}
-	return tombstone;
+	return tombstone >= 0 ? tombstone : sameLrca;
 }
 
 void vfReleaseRetiredContextBacking(uint16_t gucId)
@@ -544,12 +556,12 @@ bool vfSendCtbFastAction(void *guc, const uint32_t *request,
 	// requests and relies on MODE_DONE/DEREGISTER_DONE for the operations that
 	// complete asynchronously.  Write that native framing directly while using
 	// Apple's H2G lock and fence counter so its remaining traffic stays ordered.
-	auto *ctb = getMember<void *>(guc, 0xA10);
+	auto *ctb = getMember<void *>(guc, NG_OFF(IGHardwareGuC, 0xA10));
 	if (!ctb)
 		return false;
-	auto *lock = getMember<IOLock *>(ctb, 0x18);
-	auto *descriptor = getMember<volatile uint32_t *>(ctb, 0x48);
-	auto *buffer = getMember<volatile uint32_t *>(ctb, 0x50);
+	auto *lock = getMember<IOLock *>(ctb, NG_OFF(IGHardwareGuCCTBuffer, 0x18));
+	auto *descriptor = getMember<volatile uint32_t *>(ctb, NG_OFF(IGHardwareGuCCTBuffer, 0x48));
+	auto *buffer = getMember<volatile uint32_t *>(ctb, NG_OFF(IGHardwareGuCCTBuffer, 0x50));
 	if (!lock || (alreadyHeldQueue && alreadyHeldQueue != lock) ||
 	    !vfValidH2GMapping(descriptor, buffer)) {
 		vfMarkProtocolFault("H2G CTB mapping mismatch");
@@ -693,7 +705,7 @@ bool vfCanWaitForGuc(void *guc)
 		return false;
 	// initWithOptions creates this independent workloop. Sleeping while its
 	// gate is held prevents the software G2H event source from completing us.
-	auto *loop = guc ? getMember<IOWorkLoop *>(guc, 0xA00) : nullptr;
+	auto *loop = guc ? getMember<IOWorkLoop *>(guc, NG_OFF(IGHardwareGuC, 0xA00)) : nullptr;
 	if (!loop || loop->onThread() || loop->inGate()) {
 		vfMarkProtocolFault("synchronous GuC wait would block its completion workloop");
 		return false;
@@ -1094,13 +1106,13 @@ bool vfStopSubmissionAndSealCtb(void *guc)
 {
 	if (!vfCanWaitForGuc(guc))
 		return false;
-	auto *ctb = guc ? getMember<void *>(guc, 0xA10) : nullptr;
-	auto *h2gLock = ctb ? getMember<IOLock *>(ctb, 0x18) : nullptr;
-	auto *g2hLock = ctb ? getMember<IOLock *>(ctb, 0x20) : nullptr;
-	auto *h2gDescriptor = ctb ? getMember<volatile uint32_t *>(ctb, 0x48) : nullptr;
-	auto *h2gBuffer = ctb ? getMember<volatile uint32_t *>(ctb, 0x50) : nullptr;
-	auto *g2hDescriptor = ctb ? getMember<volatile uint32_t *>(ctb, 0x58) : nullptr;
-	auto *g2hBuffer = ctb ? getMember<volatile uint32_t *>(ctb, 0x60) : nullptr;
+	auto *ctb = guc ? getMember<void *>(guc, NG_OFF(IGHardwareGuC, 0xA10)) : nullptr;
+	auto *h2gLock = ctb ? getMember<IOLock *>(ctb, NG_OFF(IGHardwareGuCCTBuffer, 0x18)) : nullptr;
+	auto *g2hLock = ctb ? getMember<IOLock *>(ctb, NG_OFF(IGHardwareGuCCTBuffer, 0x20)) : nullptr;
+	auto *h2gDescriptor = ctb ? getMember<volatile uint32_t *>(ctb, NG_OFF(IGHardwareGuCCTBuffer, 0x48)) : nullptr;
+	auto *h2gBuffer = ctb ? getMember<volatile uint32_t *>(ctb, NG_OFF(IGHardwareGuCCTBuffer, 0x50)) : nullptr;
+	auto *g2hDescriptor = ctb ? getMember<volatile uint32_t *>(ctb, NG_OFF(IGHardwareGuCCTBuffer, 0x58)) : nullptr;
+	auto *g2hBuffer = ctb ? getMember<volatile uint32_t *>(ctb, NG_OFF(IGHardwareGuCCTBuffer, 0x60)) : nullptr;
 	if (!h2gLock || !g2hLock || h2gLock == g2hLock ||
 	    !vfValidH2GMapping(h2gDescriptor, h2gBuffer) ||
 	    !vfValidG2HMapping(g2hDescriptor, g2hBuffer)) {
@@ -1849,8 +1861,8 @@ bool vfAdmitPagePoolTransactionOwner(void *pool)
 	// entering the sleepable transaction: its queued callback admission would
 	// require a separate drain protocol around final free.
 	return pool && gVfAccelerator &&
-	       getMember<void *>(pool, 0x18) == gVfAccelerator &&
-	       getMember<uint8_t>(pool, 0x64) == 0;
+	       getMember<void *>(pool, NG_OFF(IGPagePool, 0x18)) == gVfAccelerator &&
+	       getMember<uint8_t>(pool, NG_OFF(IGPagePool, 0x64)) == 0;
 }
 
 bool vfNativeCallbackBindingsReady(void *accelerator)
@@ -1858,16 +1870,16 @@ bool vfNativeCallbackBindingsReady(void *accelerator)
 	if (!accelerator)
 		return false;
 	auto *workloop = static_cast<IOService *>(accelerator)->getWorkLoop();
-	auto *eventMachine = getMember<void *>(accelerator, 0x380);
-	auto *scheduler = getMember<void *>(accelerator, 0x1250);
-	auto *dpsmTimer = getMember<IOTimerEventSource *>(accelerator, 0x1460);
+	auto *eventMachine = getMember<void *>(accelerator, NG_OFF(IntelAccelerator, 0x380));
+	auto *scheduler = getMember<void *>(accelerator, NG_OFF(IntelAccelerator, 0x1250));
+	auto *dpsmTimer = getMember<IOTimerEventSource *>(accelerator, NG_OFF(IntelAccelerator, 0x1460));
 	if (!workloop || !eventMachine || !scheduler)
 		return false;
 
-	auto *fallback = getMember<IOInterruptEventSource *>(eventMachine, 0xD30);
-	auto *periodicSet = getMember<OSSet *>(scheduler, 0x438);
-	auto *periodicLock = getMember<IOLock *>(scheduler, 0x440);
-	auto *periodicTimer = getMember<IOTimerEventSource *>(scheduler, 0x448);
+	auto *fallback = getMember<IOInterruptEventSource *>(eventMachine, NG_OFF(IGAccelEventMachine, 0xD30));
+	auto *periodicSet = getMember<OSSet *>(scheduler, NG_OFF(IGScheduler4, 0x438));
+	auto *periodicLock = getMember<IOLock *>(scheduler, NG_OFF(IGScheduler4, 0x440));
+	auto *periodicTimer = getMember<IOTimerEventSource *>(scheduler, NG_OFF(IGScheduler4, 0x448));
 	if (!fallback || !periodicSet || !periodicLock || !periodicTimer)
 		return false;
 
@@ -1882,9 +1894,9 @@ bool vfNativeCallbackBindingsReady(void *accelerator)
 	// paths and is valid while nonzero.  Empty collections are required only
 	// after finishAllStamps() at the stop boundary below.
 	IOLockLock(periodicLock);
-	const auto fallbackUsers = getMember<uint64_t>(eventMachine, 0xD80);
-	const auto secondaryStampUsers = getMember<uint64_t>(eventMachine, 0xD90);
-	const auto periodicRefCount = getMember<uint64_t>(scheduler, 0x450);
+	const auto fallbackUsers = getMember<uint64_t>(eventMachine, NG_OFF(IGAccelEventMachine, 0xD80));
+	const auto secondaryStampUsers = getMember<uint64_t>(eventMachine, NG_OFF(IGAccelEventMachine, 0xD90));
+	const auto periodicRefCount = getMember<uint64_t>(scheduler, NG_OFF(IGScheduler4, 0x450));
 	const auto periodicMemberCount = periodicSet->getCount();
 	const bool fallbackRegistered = periodicSet->containsObject(fallback);
 	uint64_t fallbackBitmapUsers = 0;
@@ -1908,7 +1920,7 @@ bool vfNativeCallbackBindingsReady(void *accelerator)
 	const bool dpsmBindingReady =
 		!dpsmTimer || dpsmTimer->getWorkLoop() == workloop;
 	const bool sourceBindingsReady =
-		getMember<uint8_t>(eventMachine, 0xD88) == 1 &&
+		getMember<uint8_t>(eventMachine, NG_OFF(IGAccelEventMachine, 0xD88)) == 1 &&
 		fallback->getWorkLoop() == workloop &&
 		periodicTimer->getWorkLoop() == workloop &&
 		dpsmBindingReady;
@@ -1924,16 +1936,27 @@ bool vfDetachNativeCallbackSourcesBeforeBaseStop(void *accelerator)
 	if (!accelerator)
 		return false;
 	auto *workloop = static_cast<IOService *>(accelerator)->getWorkLoop();
-	auto *eventMachine = getMember<void *>(accelerator, 0x380);
-	auto *scheduler = getMember<void *>(accelerator, 0x1250);
-	if (!workloop || !eventMachine || !scheduler ||
-	    getMember<IOTimerEventSource *>(accelerator, 0x1460) != nullptr)
+	auto *eventMachine = getMember<void *>(accelerator, NG_OFF(IntelAccelerator, 0x380));
+	auto *scheduler = getMember<void *>(accelerator, NG_OFF(IntelAccelerator, 0x1250));
+	if (!workloop || !eventMachine ||
+	    getMember<IOTimerEventSource *>(accelerator, NG_OFF(IntelAccelerator, 0x1460)) != nullptr)
 		return false;
+	if (!scheduler) {
+		// Start failed before the scheduler existed: no periodic owner was ever
+		// registered; only the event machine's fallback source may be attached.
+		auto *fallback = getMember<IOInterruptEventSource *>(eventMachine, NG_OFF(IGAccelEventMachine, 0xD30));
+		if (fallback && getMember<uint8_t>(eventMachine, NG_OFF(IGAccelEventMachine, 0xD88)) == 1) {
+			fallback->disable();
+			workloop->removeEventSource(fallback);
+			getMember<uint8_t>(eventMachine, NG_OFF(IGAccelEventMachine, 0xD88)) = 0;
+		}
+		return true;
+	}
 
-	auto *fallback = getMember<IOInterruptEventSource *>(eventMachine, 0xD30);
-	auto *periodicSet = getMember<OSSet *>(scheduler, 0x438);
-	auto *periodicLock = getMember<IOLock *>(scheduler, 0x440);
-	auto *periodicTimer = getMember<IOTimerEventSource *>(scheduler, 0x448);
+	auto *fallback = getMember<IOInterruptEventSource *>(eventMachine, NG_OFF(IGAccelEventMachine, 0xD30));
+	auto *periodicSet = getMember<OSSet *>(scheduler, NG_OFF(IGScheduler4, 0x438));
+	auto *periodicLock = getMember<IOLock *>(scheduler, NG_OFF(IGScheduler4, 0x440));
+	auto *periodicTimer = getMember<IOTimerEventSource *>(scheduler, NG_OFF(IGScheduler4, 0x448));
 	if (!fallback || !periodicSet || !periodicLock || !periodicTimer)
 		return false;
 
@@ -1943,9 +1966,9 @@ bool vfDetachNativeCallbackSourcesBeforeBaseStop(void *accelerator)
 	// enter the workloop gate before acquiring scheduler+0x440.
 	IOLockLock(periodicLock);
 	const bool callbacksEmpty =
-		getMember<uint64_t>(eventMachine, 0xD80) == 0 &&
-		getMember<uint64_t>(eventMachine, 0xD90) == 0 &&
-		getMember<uint64_t>(scheduler, 0x450) == 0 &&
+		getMember<uint64_t>(eventMachine, NG_OFF(IGAccelEventMachine, 0xD80)) == 0 &&
+		getMember<uint64_t>(eventMachine, NG_OFF(IGAccelEventMachine, 0xD90)) == 0 &&
+		getMember<uint64_t>(scheduler, NG_OFF(IGScheduler4, 0x450)) == 0 &&
 		periodicSet->getCount() == 0;
 	IOLockUnlock(periodicLock);
 	if (!callbacksEmpty)
@@ -1957,7 +1980,7 @@ bool vfDetachNativeCallbackSourcesBeforeBaseStop(void *accelerator)
 	// the raw scheduler owner after this function returns.  Keep both source
 	// objects alive for their native owner free() routines; only detach them here
 	// before IOGraphicsAccelerator2::stop clears accelerator+0xf0.
-	const auto fallbackAttached = getMember<uint8_t>(eventMachine, 0xD88);
+	const auto fallbackAttached = getMember<uint8_t>(eventMachine, NG_OFF(IGAccelEventMachine, 0xD88));
 	if (fallbackAttached == 1) {
 		if (fallback->getWorkLoop() != workloop)
 			return false;
@@ -1965,7 +1988,7 @@ bool vfDetachNativeCallbackSourcesBeforeBaseStop(void *accelerator)
 		if (workloop->removeEventSource(fallback) != kIOReturnSuccess ||
 		    fallback->getWorkLoop() != nullptr)
 			return false;
-		getMember<uint8_t>(eventMachine, 0xD88) = 0;
+		getMember<uint8_t>(eventMachine, NG_OFF(IGAccelEventMachine, 0xD88)) = 0;
 	} else if (fallbackAttached != 0 || fallback->getWorkLoop() != nullptr) {
 		return false;
 	}
@@ -1985,9 +2008,9 @@ bool vfDetachNativeCallbackSourcesBeforeBaseStop(void *accelerator)
 	// its terminal state only after both raw-owner sources are detached.
 	IOLockLock(periodicLock);
 	const bool postDetachEmpty =
-		getMember<uint64_t>(eventMachine, 0xD80) == 0 &&
-		getMember<uint64_t>(eventMachine, 0xD90) == 0 &&
-		getMember<uint64_t>(scheduler, 0x450) == 0 &&
+		getMember<uint64_t>(eventMachine, NG_OFF(IGAccelEventMachine, 0xD80)) == 0 &&
+		getMember<uint64_t>(eventMachine, NG_OFF(IGAccelEventMachine, 0xD90)) == 0 &&
+		getMember<uint64_t>(scheduler, NG_OFF(IGScheduler4, 0x450)) == 0 &&
 		periodicSet->getCount() == 0;
 	IOLockUnlock(periodicLock);
 	return postDetachEmpty;
@@ -1996,11 +2019,11 @@ bool vfDetachNativeCallbackSourcesBeforeBaseStop(void *accelerator)
 bool vfDetachPartialNativeCallbackSources(void *accelerator)
 {
 	if (!accelerator ||
-	    getMember<IOTimerEventSource *>(accelerator, 0x1460) != nullptr)
+	    getMember<IOTimerEventSource *>(accelerator, NG_OFF(IntelAccelerator, 0x1460)) != nullptr)
 		return false;
 	auto *workloop = static_cast<IOService *>(accelerator)->getWorkLoop();
-	auto *eventMachine = getMember<void *>(accelerator, 0x380);
-	auto *scheduler = getMember<void *>(accelerator, 0x1250);
+	auto *eventMachine = getMember<void *>(accelerator, NG_OFF(IntelAccelerator, 0x380));
+	auto *scheduler = getMember<void *>(accelerator, NG_OFF(IntelAccelerator, 0x1250));
 	if (!eventMachine && !scheduler)
 		return true;
 	if (!workloop)
@@ -2014,33 +2037,33 @@ bool vfDetachPartialNativeCallbackSources(void *accelerator)
 	// provider, which deliberately skips base stop.  In both cases only
 	// zero-use partial bindings may survive to this helper.
 	if (eventMachine) {
-		auto *fallback = getMember<IOInterruptEventSource *>(eventMachine, 0xD30);
-		if (getMember<uint64_t>(eventMachine, 0xD80) != 0 ||
-		    getMember<uint64_t>(eventMachine, 0xD90) != 0)
+		auto *fallback = getMember<IOInterruptEventSource *>(eventMachine, NG_OFF(IGAccelEventMachine, 0xD30));
+		if (getMember<uint64_t>(eventMachine, NG_OFF(IGAccelEventMachine, 0xD80)) != 0 ||
+		    getMember<uint64_t>(eventMachine, NG_OFF(IGAccelEventMachine, 0xD90)) != 0)
 			return false;
-		if (getMember<uint8_t>(eventMachine, 0xD88) == 1) {
+		if (getMember<uint8_t>(eventMachine, NG_OFF(IGAccelEventMachine, 0xD88)) == 1) {
 			if (!fallback || fallback->getWorkLoop() != workloop)
 				return false;
 			fallback->disable();
 			if (workloop->removeEventSource(fallback) != kIOReturnSuccess ||
 			    fallback->getWorkLoop() != nullptr)
 				return false;
-			getMember<uint8_t>(eventMachine, 0xD88) = 0;
-		} else if (getMember<uint8_t>(eventMachine, 0xD88) != 0 ||
+			getMember<uint8_t>(eventMachine, NG_OFF(IGAccelEventMachine, 0xD88)) = 0;
+		} else if (getMember<uint8_t>(eventMachine, NG_OFF(IGAccelEventMachine, 0xD88)) != 0 ||
 		           (fallback && fallback->getWorkLoop() != nullptr)) {
 			return false;
 		}
 	}
 
 	if (scheduler) {
-		auto *periodicSet = getMember<OSSet *>(scheduler, 0x438);
-		auto *periodicLock = getMember<IOLock *>(scheduler, 0x440);
-		auto *periodicTimer = getMember<IOTimerEventSource *>(scheduler, 0x448);
+		auto *periodicSet = getMember<OSSet *>(scheduler, NG_OFF(IGScheduler4, 0x438));
+		auto *periodicLock = getMember<IOLock *>(scheduler, NG_OFF(IGScheduler4, 0x440));
+		auto *periodicTimer = getMember<IOTimerEventSource *>(scheduler, NG_OFF(IGScheduler4, 0x448));
 		if (!periodicSet || !periodicLock || !periodicTimer)
 			return false;
 		IOLockLock(periodicLock);
 		const bool callbacksEmpty =
-			getMember<uint64_t>(scheduler, 0x450) == 0 &&
+			getMember<uint64_t>(scheduler, NG_OFF(IGScheduler4, 0x450)) == 0 &&
 			periodicSet->getCount() == 0;
 		IOLockUnlock(periodicLock);
 		if (!callbacksEmpty)
@@ -2057,21 +2080,21 @@ bool vfDetachPartialNativeCallbackSources(void *accelerator)
 	}
 
 	if (scheduler) {
-		auto *periodicSet = getMember<OSSet *>(scheduler, 0x438);
-		auto *periodicLock = getMember<IOLock *>(scheduler, 0x440);
+		auto *periodicSet = getMember<OSSet *>(scheduler, NG_OFF(IGScheduler4, 0x438));
+		auto *periodicLock = getMember<IOLock *>(scheduler, NG_OFF(IGScheduler4, 0x440));
 		IOLockLock(periodicLock);
 		const bool postDetachEmpty =
 			(!eventMachine ||
-			 (getMember<uint64_t>(eventMachine, 0xD80) == 0 &&
-			  getMember<uint64_t>(eventMachine, 0xD90) == 0)) &&
-			getMember<uint64_t>(scheduler, 0x450) == 0 &&
+			 (getMember<uint64_t>(eventMachine, NG_OFF(IGAccelEventMachine, 0xD80)) == 0 &&
+			  getMember<uint64_t>(eventMachine, NG_OFF(IGAccelEventMachine, 0xD90)) == 0)) &&
+			getMember<uint64_t>(scheduler, NG_OFF(IGScheduler4, 0x450)) == 0 &&
 			periodicSet->getCount() == 0;
 		IOLockUnlock(periodicLock);
 		return postDetachEmpty;
 	}
 	return !eventMachine ||
-	       (getMember<uint64_t>(eventMachine, 0xD80) == 0 &&
-	        getMember<uint64_t>(eventMachine, 0xD90) == 0);
+	       (getMember<uint64_t>(eventMachine, NG_OFF(IGAccelEventMachine, 0xD80)) == 0 &&
+	        getMember<uint64_t>(eventMachine, NG_OFF(IGAccelEventMachine, 0xD90)) == 0);
 }
 
 static bool vfWaitMmioHeader(NGreen *cb, bool busyPhase, uint32_t &header)

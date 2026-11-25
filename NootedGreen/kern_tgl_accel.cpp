@@ -1,6 +1,7 @@
 //  Copyright © 2026 Stezza @ inc. Licensed under the Thou Shalt Not Profit License version 1.0. See LICENSE for
 //  details.
 #include "kern_tgl_accel.hpp"
+#include "kern_layout.hpp"
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOUserClient.h>
 #include <sys/proc.h>
@@ -59,6 +60,7 @@
 // at a now-empty PTE afterwards is unlinked under xnu's PV and hash bit locks.
 // The unlinked hashed entry (48 bytes) is left allocated.
 #include "kern_vf_internal.hpp"
+#include "kern_icl_patches.hpp"
 
 // TGL FB — com.xxxxx (loaded from /Library/Extensions/)
 static const char *pathsTGLFB[] = {
@@ -87,6 +89,21 @@ static KernelPatcher::KextInfo kextG11HWT {"com.xxxxx.driver.AppleIntelTGLGraphi
 // TGL HW — com.apple (loaded from /Library/Extensions/)
 static KernelPatcher::KextInfo kextG11HWTA {"com.apple.driver.AppleIntelTGLGraphics", pathsTGLHW, 1,
 	{true, false, false, true}, {},
+	KernelPatcher::KextInfo::Unloaded};
+
+// ICL (-ngicl): Tahoe's own Ice Lake accelerator and framebuffer from the System KC.
+// NootedGreen must be in the Boot KC (OpenCore) to see them load.
+static const char *pathsICLHW[] = {
+	"/System/Library/Extensions/AppleIntelICLGraphics.kext/Contents/MacOS/AppleIntelICLGraphics",
+};
+static KernelPatcher::KextInfo kextICLHW {"com.apple.driver.AppleIntelICLGraphics", pathsICLHW, 1,
+	{true, false, false, false, true}, {},
+	KernelPatcher::KextInfo::Unloaded};
+static const char *pathsICLFB[] = {
+	"/System/Library/Extensions/AppleIntelICLLPGraphicsFramebuffer.kext/Contents/MacOS/AppleIntelICLLPGraphicsFramebuffer",
+};
+static KernelPatcher::KextInfo kextICLFB {"com.apple.driver.AppleIntelICLLPGraphicsFramebuffer", pathsICLFB, 1,
+	{true, false, false, false, true}, {},
 	KernelPatcher::KextInfo::Unloaded};
 
 // Resolve the native accelerator lifecycle API from the running Tahoe
@@ -138,10 +155,177 @@ static uint64_t vfTestEventExcluding(void *that, void *event, int) {
 	return reinterpret_cast<uint64_t (*)(void *, void *, int)>(gVfTestEventExcludingOrg)(that, event, -1);
 }
 
+// TGL accelerator symbol -> ICL symbol. nullptr: the ICL kext has no such
+// function and the request is dropped (Gen12-only CCS/aux/HiZ/doorbell-topology
+// paths, or native ICL code that only touches memory).
+static const char *ngIclSymbol(const char *symbol) {
+	static const struct {
+		const char *tgl, *icl;
+	} map[] = {
+		{"__ZN21IntelTGLMemoryManager11detectEDRAMEv", "__ZN21IntelICLMemoryManager11detectEDRAMEv"},
+		{"__ZN21IntelTGLMemoryManager14initGTL3LayoutEv", "__ZN21IntelICLMemoryManager14initGTL3LayoutEv"},
+		{"__ZN21IntelTGLMemoryManager24updatePageAttributeTableEv",
+		 "__ZN21IntelICLMemoryManager24updatePageAttributeTableEv"},
+		// ICL keeps initMOCSTableEntries in IGMemoryManager, which is routed as well.
+		{"__ZN21IntelTGLMemoryManager20initMOCSTableEntriesEv", nullptr},
+		{"__ZN17IGInterruptBridge17serviceInterruptsERK8IGBitSetILm46EE",
+		 "__ZN17IGInterruptBridge17serviceInterruptsERK8IGBitSetILm41EE"},
+		{"__ZN17IGInterruptBridge22readAndClearInterruptsER8IGBitSetILm46EE",
+		 "__ZN17IGInterruptBridge22readAndClearInterruptsER8IGBitSetILm41EE"},
+		{"__ZN18IGTelemetryManager21telemetryReadOaBufferEP21MDAPIReadOABufferOpInP22MDAPIReadOABufferOpOutPyR19TelemetryConnection",
+		 "__ZN18IGTelemetryManager21telemetryReadOaBufferEP21MDAPIReadOABufferOpInP22MDAPIReadOABufferOpOutyPyR19TelemetryConnection"},
+		// NG never uses Apple's doorbells (direct LRCA submission); ICL's
+		// allocator init writes only object memory and has no SQIDI topology.
+		{"__ZN13IGHardwareGuC23readDoorbellSQIDIConfigEv", nullptr},
+		{"__ZN13IGHardwareGuC13initDoorbellsEv", nullptr},
+		{"__ZN14IGAuxPageTable11withOptionsEP16IntelAcceleratorP11IGAccelTask", nullptr},
+		{"__ZN15IGAccelResource16submitCCSResolveEPNS_17ResourceInfoEntryER16IntelAcceleratorP11IGAccelTask20EIntelCCSResolveTypehh",
+		 nullptr},
+		{"__ZN15IGAccelResource18submitDepthResolveEPNS_17ResourceInfoEntryER16IntelAcceleratorP11IGAccelTask17EIntelResolveTypehhtt",
+		 nullptr},
+	};
+	for (const auto &m : map)
+		if (!strcmp(m.tgl, symbol))
+			return m.icl;
+	return symbol;
+}
+
+static bool ngRouteMultiple(KernelPatcher &patcher, size_t index, KernelPatcher::RouteRequest *requests, size_t count,
+	mach_vm_address_t address, size_t size) {
+	if (ngKext == NGKext::TGL)
+		return patcher.routeMultiple(index, requests, count, address, size);
+	for (size_t i = 0; i < count; i++) {
+		requests[i].symbol = ngIclSymbol(requests[i].symbol);
+		if (requests[i].symbol && !patcher.routeMultiple(index, &requests[i], 1, address, size)) {
+			SYSLOG("ngreen", "ICL: cannot route %s", requests[i].symbol);
+			return false;
+		}
+	}
+	return true;
+}
+
+template <size_t N>
+static bool ngRouteMultiple(KernelPatcher &patcher, size_t index, KernelPatcher::RouteRequest (&requests)[N],
+	mach_vm_address_t address, size_t size) {
+	return ngRouteMultiple(patcher, index, requests, N, address, size);
+}
+
+template <size_t N>
+static bool ngSolveMultiple(KernelPatcher &patcher, size_t index, KernelPatcher::SolveRequest (&requests)[N],
+	mach_vm_address_t address, size_t size) {
+	if (ngKext == NGKext::TGL)
+		return patcher.solveMultiple(index, requests, address, size);
+	for (auto &r : requests) {
+		r.symbol = ngIclSymbol(r.symbol);
+		if (r.symbol && !patcher.solveMultiple(index, &r, 1, address, size)) {
+			SYSLOG("ngreen", "ICL: cannot solve %s", r.symbol);
+			return false;
+		}
+	}
+	return true;
+}
+
+// ICL payload byte patches (kern_icl_patches.hpp), each bounded to its function.
+static bool ngApplyIclPatches(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
+	using namespace NGIclPatch;
+	uint8_t slice[sizeof(sliceFuseReplace)], subslice[sizeof(subsliceFuseReplace)], eu[sizeof(euFuseReplace)],
+		media[sizeof(mediaFuseReplace)], rpm[sizeof(rpmConfigReplace)];
+	memcpy(slice, sliceFuseReplace, sizeof(slice));
+	memcpy(subslice, subsliceFuseReplace, sizeof(subslice));
+	memcpy(eu, euFuseReplace, sizeof(eu));
+	memcpy(media, mediaFuseReplace, sizeof(media));
+	memcpy(rpm, rpmConfigReplace, sizeof(rpm));
+	if (!gVfRuntimeReady) {
+		SYSLOG("ngreen", "ICL: VF runtime fuses not relayed");
+		return false;
+	}
+	NGVfRuntime::writeImmediate32(slice + 2, gVfRuntimeRegisters.sliceEnable & 0xFFU);
+	NGVfRuntime::writeImmediate32(subslice + 1, subsliceDisable(gVfTopology.geometryDssMask));
+	NGVfRuntime::writeImmediate32(eu + 1, gVfRuntimeRegisters.euDisable & 0xFFU);
+	NGVfRuntime::writeImmediate32(media + 2, gVfRuntimeRegisters.veboxVdboxDisable);
+	NGVfRuntime::writeImmediate32(rpm + 1, gVfRuntimeRegisters.rpmConfig0);
+
+	static constexpr const char *workQueueInit =
+		"__ZN22IGHardwareGuCWorkQueue19initWithAcceleratorEP22IOGraphicsAccelerator2jP37UK_GEN11_SCHED_PROCESS_DESCRIPTOR_REC";
+	static constexpr const char *rectList =
+		"__ZL22blit3d_submit_rectlistP23IGHardwareBlit3DContextP15blit3d_params_tPK8IGVectorI11rect_pair_t25IGIOMallocAllocatorPolicyE";
+	static constexpr const char *gpuInfo = "__ZN16IntelAccelerator10getGPUInfoEv";
+	const struct {
+		const char *symbol;
+		size_t length;
+		const uint8_t *find, *replace;
+		size_t size, count;
+	} patches[] = {
+#define NGP(sym, len, f, r, n) {sym, len, f, r, sizeof(f), n}
+		NGP("__ZN25IGHardwareExtendedContext15initWithOptionsEP11IGAccelTaskRK31IGHardwareExtendedContextParams", 0xf4,
+		    extendedInitFind, extendedInitReplace, 1),
+		NGP(rectList, 0x20d8, rectListCapacityFind, rectListCapacityReplace, 1),
+		NGP("__ZN13IGHardwareGuC11withOptionsEP16IntelAccelerator", 0x48, gucFactoryFind, gucFactoryReplace, 1),
+		NGP("__ZN15IGMemoryManager12initPagePoolEv", 0xbe, poolUnwindFind, poolUnwindReplace, 1),
+		NGP("__ZN12IGScheduler419initWithAcceleratorEP22IOGraphicsAccelerator2", 0xa8, schedulerInitFind,
+		    schedulerInitReplace, 1),
+		NGP("__ZN16IntelAccelerator33registerWithFramebufferControllerEv", 0x230, framebufferWaitFind,
+		    framebufferWaitReplace, 1),
+		NGP("__ZN16IntelAccelerator5startEP9IOService", 0xa9a, nativePublicationFind, nativePublicationReplace, 1),
+		NGP("__ZN15IGAccelResource38calculateIOSurfaceDeviceCacheVRAMBytesEPyS0_", 0xd4a, surfacePlaneDivisionFind,
+		    surfacePlaneDivisionReplace, 1),
+		NGP(workQueueInit, 0xe2, gtcrInvalidateFind, gtcrInvalidateReplace, 1),
+		NGP("__ZN22IGHardwareGuCWorkQueue4freeEv", 0x7c, gtcrInvalidateFind, gtcrInvalidateReplace, 1),
+		NGP("__ZN21IGHardwareGuCCTBuffer19initWithAcceleratorEP22IOGraphicsAccelerator2", 0xf4, gtcrInvalidateFind,
+		    gtcrInvalidateReplace, 1),
+		NGP("__ZN21IGHardwareGuCCTBuffer4freeEv", 0x9c, gtcrInvalidateFind, gtcrInvalidateReplace, 1),
+		NGP("__ZN13IGHardwareGuC16releaseUkContextEj", 0x100, gtcrInvalidateFind, gtcrInvalidateReplace, 1),
+		NGP(rectList, 0x20d8, store00Find, store00Replace, 6),
+		NGP(rectList, 0x20d8, store20Find, store20Replace, 4),
+		NGP(rectList, 0x20d8, store40Find, store40Replace, 1),
+		NGP(rectList, 0x20d8, store50Find, store50Replace, 1),
+		NGP(rectList, 0x20d8, store30Find, store30Replace, 1),
+		NGP(rectList, 0x20d8, store10Find, store10Replace, 1),
+		NGP(gpuInfo, 0x578, sliceFuseFind, slice, 1),
+		NGP(gpuInfo, 0x578, subsliceFuseFind, subslice, 1),
+		NGP(gpuInfo, 0x578, euFuseFind, eu, 1),
+		NGP(gpuInfo, 0x578, mediaFuseFind, media, 1),
+		NGP(gpuInfo, 0x578, rpmConfigFind, rpm, 1),
+		NGP("__ZN19IGHardwarePageTable11commitRangeERK14IGAddressRangePK16IGAccelMemoryMap", 0x3d4, pteRwCommitFind,
+		    pteRwCommitReplace, 1),
+		NGP("__ZN19IGHardwarePageTable11updateRangeERK14IGAddressRangePK16IGAccelMemoryMap", 0x35e, pteRwUpdateFind,
+		    pteRwUpdateReplace, 1),
+#undef NGP
+	};
+	for (const auto &p : patches) {
+		const auto start = patcher.solveSymbol(index, p.symbol, address, size);
+		if (!start) {
+			SYSLOG("ngreen", "ICL: missing %s", p.symbol);
+			patcher.clearError();
+			return false;
+		}
+		LookupPatchPlus const patch {&kextICLHW, p.find, p.replace, p.size, p.count};
+		if (!patch.apply(patcher, start, p.length)) {
+			SYSLOG("ngreen", "ICL: patch failed in %s", p.symbol);
+			return false;
+		}
+	}
+	SYSLOG("ngreen", "ICL: applied %zu payload patches (fuses slice=%x dss=%x eu=%x media=%x)", arrsize(patches),
+	       gVfRuntimeRegisters.sliceEnable & 0xFFU, gVfTopology.geometryDssMask, gVfRuntimeRegisters.euDisable & 0xFFU,
+	       gVfRuntimeRegisters.veboxVdboxDisable);
+	return true;
+}
+
 TglAccel *TglAccel::callback = nullptr;
 
 void TglAccel::init() {
 	callback = this;
+	if (checkKernelArgument("-ngicl")) {
+		ngKext = NGKext::ICL;
+		SYSLOG("ngreen", "TglAccel::init: ICL kext target");
+		lilu.onKextLoadForce(&kextICLFB);
+		lilu.onKextLoadForce(&kextICLHW);
+		if (checkKernelArgument("-ngiclgo")) {
+			lilu.onKextLoadForce(&kextIOAcceleratorFamily2);
+			lilu.onKextLoadForce(&kextIOPCIFamily);
+		}
+		return;
+	}
 	const bool tglRequested = checkKernelArgument("-ngreentglfb") ||
 		checkKernelArgument("-ngreentglwithgfx") ||
 		checkKernelArgument("-ngreentglgfx");
@@ -164,6 +348,150 @@ void TglAccel::init() {
 		lilu.onKextLoadForce(&kextG11HWT);
 		lilu.onKextLoadForce(&kextG11HWTA);
 	}
+}
+
+// A VF has no power control of its own (GuC schedules the engines), and the
+// native sleep path stops the engine through PF-only registers. The idle timer
+// drops the ICL accelerator to sleep whenever user space is quiet.
+static IOReturn vfSetPowerState(void *, unsigned long, IOService *) {
+	return kIOPMAckImplied;
+}
+
+// The ICL display machine stops and restarts the whole engine around every
+// display mode change; the VF display is NDRV and its engines belong to GuC.
+static bool vfDisplayModeWillChange(void *) {
+	SYSLOG("ngreen", "ICL: display mode will change");
+	return true;
+}
+
+static mach_vm_address_t gIclEnableAccelerator {};
+
+// The family display machine disables the accelerator around a mode change and
+// re-enables it only if the vendor hook does (TGL: displayModeDidChange ->
+// startGraphicsEngine -> enableAccelerator). Do that part here.
+static bool vfDisplayModeChange(void *displayMachine) {
+	auto *accelerator = displayMachine ? getMember<void *>(displayMachine, 0x128) : nullptr;
+	const bool enable = accelerator && gIclEnableAccelerator;
+	if (enable)
+		reinterpret_cast<void (*)(void *)>(gIclEnableAccelerator)(accelerator);
+	SYSLOG("ngreen", "ICL: display mode did change; accelerator %p %s", accelerator, enable ? "re-enabled" : "NOT enabled");
+	return true;
+}
+
+static IOReturn vfTelemetryPrepare(void *, uint32_t) {
+	return kIOReturnSuccess;
+}
+
+// ICL IGHeapsAccess (IGAccelCommandQueue +0x6b8) keeps raw pointers to the
+// state heaps a command buffer locked: +0x00 id[6], +0x18 resource[6], +0x48
+// kernel-mapping flag[6], +0x50 {kernel data, size}[6]. Locking only
+// prepare()s a heap (no reference); IGAccelCommandQueue::externalMethod
+// drops the slots after submit_command_buffers has released the accelerator
+// busy lock, so a heap the client frees in that window is complete()d after
+// free (panic). Drop them at the end of each command buffer instead, while
+// the busy lock is still held (process_command_buffer -> processCommandBuffer);
+// the externalMethod loop then finds them empty.
+static constexpr size_t kIclHeaps = 0x6b8, kIclHeapSlots = 6;
+static mach_vm_address_t gIclReleaseKernelData {}, gOrgIclProcessCB {};
+
+static void vfIclDropHeaps(void *queue) {
+	auto *heaps = reinterpret_cast<uint8_t *>(queue) + kIclHeaps;
+	for (size_t i = 0; i < kIclHeapSlots; i++) {
+		auto &mapped = getMember<uint8_t>(heaps, 0x48 + i);
+		if (!(mapped & 1))
+			continue;
+		auto &resource = getMember<OSObject *>(heaps, 0x18 + 8 * i);
+		auto &data = getMember<void *>(heaps, 0x50 + 16 * i);
+		if (data && resource) {
+			reinterpret_cast<void (*)(OSObject *)>(gIclReleaseKernelData)(resource);
+			data = nullptr;
+			getMember<uint64_t>(heaps, 0x58 + 16 * i) = 0;
+		}
+		if (resource) {
+			using Complete = void (*)(OSObject *);
+			reinterpret_cast<Complete>((*reinterpret_cast<void ***>(resource))[0x178 / 8])(resource); // IGAccelResource::complete
+			resource = nullptr;
+		}
+		mapped = 0;
+		getMember<uint32_t>(heaps, 4 * i) = 0;
+	}
+}
+
+static uint64_t vfIclProcessCommandBuffer(void *queue, uint32_t a, uint32_t b) {
+	const uint64_t ret = FunctionCast(vfIclProcessCommandBuffer, gOrgIclProcessCB)(queue, a, b);
+	vfIclDropHeaps(queue);
+	return ret;
+}
+
+// PPGTT PTE attributes (bit 1 = R/W). Entries synchronized from the global
+// GTT (kernel contexts' stamp pages) carry no R/W bit; Gen11 ignored it but
+// Gen12 faults on the rings' post-sync writes (GuC CAT error). Always R/W.
+static mach_vm_address_t gOrgIclPpgttMap {}, gOrgIclPpgttRemap {}, gOrgIclPpgttDummy {};
+// Debug (IOP CAT): which resources report pitch 0 (the surface-state patch
+// then writes pitch field 0x3FFFF = 256 KiB rows).
+static mach_vm_address_t gOrgIclTexData {};
+static void vfIclTexData(void *resource, uint64_t *address, uint32_t *pitch) {
+	FunctionCast(vfIclTexData, gOrgIclTexData)(resource, address, pitch);
+	if (pitch && !*pitch && resource) {
+		static uint32_t logs = 0;
+		if (logs++ < 24) {
+			auto *r = static_cast<const uint8_t *>(resource);
+			auto u32 = [r](uint32_t o) { return *reinterpret_cast<const uint32_t *>(r + o); };
+			SYSLOG("ngreen", "ICLTEX: pitch 0 res=%p type=%02x addr=%llx b0=%08x b4=%08x b8=%08x bc=%08x c0=%08x c4=%08x f8=%08x fc=%08x 194=%08x 1d4=%08x",
+			       resource, r[0x14], address ? static_cast<unsigned long long>(*address) : 0ULL, u32(0xb0), u32(0xb4), u32(0xb8), u32(0xbc),
+			       u32(0xc0), u32(0xc4), u32(0xf8), u32(0xfc), u32(0x194), u32(0x1d4));
+		}
+	}
+}
+
+// ICL leaves PPGTT dummy (scratch) PTEs read-only; a stray GPU write there is a
+// GuC CAT. i915 keeps its scratch page writable.
+static bool vfIclPpgttDummy(void *table, const void *range, uint64_t attributes) {
+	static int rw = -1;
+	if (rw < 0)
+		rw = checkKernelArgument("-ngicldummyrw");
+	return FunctionCast(vfIclPpgttDummy, gOrgIclPpgttDummy)(table, range, rw ? attributes | 2 : attributes);
+}
+static bool vfIclPpgttMap(void *table, const void *range, uint64_t physical, uint64_t attributes) {
+	return FunctionCast(vfIclPpgttMap, gOrgIclPpgttMap)(table, range, physical, attributes | 2);
+}
+static bool vfIclPpgttRemap(void *table, const void *range, uint64_t physical, uint64_t attributes) {
+	return FunctionCast(vfIclPpgttRemap, gOrgIclPpgttRemap)(table, range, physical, attributes | 2);
+}
+
+static mach_vm_address_t gOrgNewUserClient {};
+
+// Phase 2: only the process named by ngiclclient= may open the ICL accelerator
+// (a test program; WindowServer stays on the NDRV path).
+static IOReturn vfRejectUserClient(void *that, task_t task, void *id, uint32_t type, IOUserClient **handler) {
+	static char allowed[128] {};
+	static bool parsed = false;
+	if (!parsed) {
+		parsed = true;
+		if (!PE_parse_boot_argn("ngiclclient", allowed, sizeof(allowed)))
+			allowed[0] = '\0';
+	}
+	char name[32] {};
+	proc_selfname(name, sizeof(name));
+	// ngiclclient=name[,name...]
+	bool match = false;
+	for (const char *p = allowed; *p && !match;) {
+		const char *end = strchr(p, ',');
+		const size_t n = end ? static_cast<size_t>(end - p) : strlen(p);
+		match = n && n == strlen(name) && !strncmp(p, name, n);
+		p = end ? end + 1 : p + n;
+	}
+	if (match && gOrgNewUserClient) {
+		// IOGraphicsAccelerator2: +0xc78 bit 1 = enabled, +0x378 display machine
+		// (+0x10c mode change nesting, +0x128 accelerator).
+		auto *dm = getMember<uint8_t *>(that, 0x378);
+		SYSLOG("ngreen", "ICL: user client type %u for %s flags=0x%x dm=%p nest=%u",
+		       type, name, getMember<uint32_t>(that, 0xc78), dm, dm ? getMember<uint32_t>(dm, 0x10c) : 0);
+		return FunctionCast(vfRejectUserClient, gOrgNewUserClient)(that, task, id, type, handler);
+	}
+	if (handler)
+		*handler = nullptr;
+	return kIOReturnUnsupported;
 }
 
 static void *vfRejectPhysicalFramebufferProbe(void *, void *, int *) {
@@ -289,6 +617,30 @@ void TglAccel::publishAcceleratorWhenReady() {
 		ngArmV349MediaExecObservation();
 }
 
+// A VF has no display controller: the ICL framebuffer must never probe it.
+bool TglAccel::processIclFramebuffer(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
+	KernelPatcher::RouteRequest reject[] = {
+		{"__ZN31AppleIntelFramebufferController5probeEP9IOServicePi", vfRejectPhysicalFramebufferProbe},
+		{"__ZN31AppleIntelFramebufferController5startEP9IOService", vfRejectPhysicalFramebufferStart},
+	};
+	PANIC_COND(!patcher.routeMultiple(index, reject, address, size), "ngreen",
+		"Cannot contain the ICL framebuffer");
+	SYSLOG("ngreen", "ICL framebuffer probe/start rejected");
+	return true;
+}
+
+// Until every layout entry and patch group is ported, the ICL accelerator is kept
+// from probing: native start on a VF touches PF-only MMIO.
+bool TglAccel::processIclAccelerator(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
+	const bool layout = ngLayoutComplete(true);
+	SYSLOG("ngreen", "ICL accelerator loaded: layout %s; probe rejected (port incomplete)",
+	       layout ? "complete" : "incomplete");
+	KernelPatcher::RouteRequest reject {"__ZN16IntelAccelerator5probeEP9IOServicePi", vfRejectPhysicalFramebufferProbe};
+	PANIC_COND(!patcher.routeMultiple(index, &reject, 1, address, size), "ngreen",
+		"Cannot contain the ICL accelerator");
+	return true;
+}
+
 bool TglAccel::processKext(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
 	if (index == kextIOPCIFamily.loadIndex) {
 		if (!this->ioPciConfigureInterrupts)
@@ -305,6 +657,17 @@ bool TglAccel::processKext(KernelPatcher &patcher, size_t index, mach_vm_address
 	if (index == kextIOAcceleratorFamily2.loadIndex) {
 		if (!OSCompareAndSwap(0, 1, &gIoAccelProcessing))
 			return true;
+		// Until the ICL UMD emits Gen12 work (migration phase 2), keep user space
+		// off the ICL accelerator; -ngicluser lifts this.
+		if (ngKext == NGKext::ICL && !checkKernelArgument("-ngicluser")) {
+			KernelPatcher::RouteRequest noUser {"__ZN22IOGraphicsAccelerator213newUserClientEP4taskPvjPP12IOUserClient",
+				vfRejectUserClient, gOrgNewUserClient};
+			PANIC_COND(!patcher.routeMultiple(index, &noUser, 1, address, size), "ngreen",
+				"Cannot block ICL user clients");
+			SYSLOG("ngreen", "ICL: user clients blocked (kernel-only bring-up)");
+		}
+		if (ngKext == NGKext::ICL)
+			vfIclRegisterSysctl();
 		V373::install(patcher);
 		if (!familyLayoutMatches(patcher, index, address, size)) {
 			gTglAccelDisabled = true;
@@ -345,6 +708,14 @@ bool TglAccel::processKext(KernelPatcher &patcher, size_t index, mach_vm_address
 		};
 		PANIC_COND(!patcher.solveMultiple(index, lifecycle, address, size),
 			"ngreen", "Cannot resolve native IOAccelerator lifecycle API");
+		gIclEnableAccelerator = this->ioGraphicsEnableAccelerator;
+		if (ngKext == NGKext::ICL) {
+			KernelPatcher::SolveRequest heapApi[] = {
+				{"__ZN16IOAccelResource217releaseKernelDataEv", gIclReleaseKernelData},
+			};
+			PANIC_COND(!patcher.solveMultiple(index, heapApi, address, size), "ngreen",
+				"Cannot resolve IOAccelResource2::releaseKernelData");
+		}
 		{
 			KernelPatcher::RouteRequest eventRoutes[] = {
 				{"__ZN24IOAccelEventMachineFast224writeEventBarrierCommandEP17IOAccelEventQueueP12IOAccelEventP17vendevtBarrierReci",
@@ -432,6 +803,11 @@ bool TglAccel::processKext(KernelPatcher &patcher, size_t index, mach_vm_address
 		return true;
 	}
 
+	if (index == kextICLFB.loadIndex)
+		return processIclFramebuffer(patcher, index, address, size);
+	if (index == kextICLHW.loadIndex && !checkKernelArgument("-ngiclgo"))
+		return processIclAccelerator(patcher, index, address, size);
+
 	const bool physicalFramebuffer = index == kextG11FBT.loadIndex ||
 		index == kextG11FBTA.loadIndex;
 	const auto *image = reinterpret_cast<const uint8_t *>(address);
@@ -501,14 +877,22 @@ bool TglAccel::processKext(KernelPatcher &patcher, size_t index, mach_vm_address
 
 		return true;
 		
-	} else if (kextG11HWT.loadIndex == index || kextG11HWTA.loadIndex == index) {
+	} else if (kextG11HWT.loadIndex == index || kextG11HWTA.loadIndex == index || kextICLHW.loadIndex == index) {
+		const bool icl = ngKext == NGKext::ICL;
 		if (!OSCompareAndSwap(0, 1, &gTglProcessed))
 			return true;
 		// Nothing is routed yet and the TGL personality is only published at the
 		// end, so any failure up to the VF bootstrap leaves macOS booting
 		// unaccelerated instead of panicking (a panic at every boot makes macOS
 		// drop the auxiliary kernel collection).
-		const auto disable = [](const char *reason) {
+		const auto disable = [&](const char *reason) {
+			if (icl) {
+				// The native ICL personality matches by itself: keep it off the VF.
+				KernelPatcher::RouteRequest reject {"__ZN16IntelAccelerator5probeEP9IOServicePi",
+					vfRejectPhysicalFramebufferProbe};
+				PANIC_COND(!patcher.routeMultiple(index, &reject, 1, address, size), "ngreen",
+					"Cannot contain the ICL accelerator");
+			}
 			ngReleaseTglBusyHold();
 			SYSLOG("ngreen", "%s; GPU acceleration disabled", reason);
 			return true;
@@ -516,9 +900,9 @@ bool TglAccel::processKext(KernelPatcher &patcher, size_t index, mach_vm_address
 		if (gTglAccelDisabled)
 			return disable("AppleIntelTGLGraphics left unpatched");
 		if (!NGBinaryIdentity::matchesKextUuid(reinterpret_cast<const uint8_t *>(address), size,
-		        NGBinaryIdentity::tglVfPayloadUuid))
-			return disable("Unsupported AppleIntelTGLGraphics build");
-		auto *activeKext = (kextG11HWTA.loadIndex == index) ? &kextG11HWTA : &kextG11HWT;
+		        icl ? NGBinaryIdentity::iclPayloadUuid : NGBinaryIdentity::tglVfPayloadUuid))
+			return disable(icl ? "Unsupported AppleIntelICLGraphics build" : "Unsupported AppleIntelTGLGraphics build");
+		auto *activeKext = icl ? &kextICLHW : (kextG11HWTA.loadIndex == index) ? &kextG11HWTA : &kextG11HWT;
 		SYSLOG("ngreen", "init AppleIntelTGLGraphics (HW accelerator)");
 		if (!NGreen::callback->setRMMIOIfNecessary())
 			return disable("Cannot map TGL accelerator BAR0");
@@ -555,6 +939,10 @@ bool TglAccel::processKext(KernelPatcher &patcher, size_t index, mach_vm_address
 			KernelPatcher::RouteRequest telemetryRoutes[] = {
 				{"__ZN18IGTelemetryManager14printDashboardEy",
 				 vfTelemetryPrintDashboard},
+				// ICL's telemetryCreateManager calls this directly; it programs
+				// and polls PF-owned perf-counter registers.
+				{"__ZN18IGTelemetryManager16prepareTelemetryEj",
+				 vfTelemetryPrepare},
 				{"__ZN18IGTelemetryManager19initWithAcceleratorEP16IntelAcceleratorj",
 				 vfTelemetryInitWithAccelerator},
 				{"__ZN18IGTelemetryManager15telemetryRetainEv",
@@ -596,7 +984,7 @@ bool TglAccel::processKext(KernelPatcher &patcher, size_t index, mach_vm_address
 				{"__ZN16IntelAccelerator16unregisterSysctlEv",
 				 vfDisableDebugSysctl},
 			};
-			PANIC_COND(!patcher.routeMultiple(
+			PANIC_COND(!ngRouteMultiple(patcher,
 			               index, telemetryRoutes, address, size), "ngreen",
 			           "Failed to isolate VF telemetry and OA hardware paths");
 			SYSLOG("ngreen", "V260: disabled PF-owned telemetry/OA and debug-sysctl paths for VF");
@@ -623,7 +1011,7 @@ bool TglAccel::processKext(KernelPatcher &patcher, size_t index, mach_vm_address
 				// the next bootstrap allocation starts.
 				{"__ZN11IGAccelTask12fTaskCounterE", this->igAccelTaskCounter},
 			};
-			PANIC_COND(!patcher.solveMultiple(index, solveRequests, address, size), "ngreen",
+			PANIC_COND(!ngSolveMultiple(patcher, index, solveRequests, address, size), "ngreen",
 			           "Failed to resolve mandatory TGL accelerator bootstrap symbols");
 		}
 
@@ -655,13 +1043,14 @@ bool TglAccel::processKext(KernelPatcher &patcher, size_t index, mach_vm_address
 				{"__ZN22IGHardwareGuCWorkQueue11withOptionsEP22IOGraphicsAccelerator2jP37UK_GEN11_SCHED_PROCESS_DESCRIPTOR_REC",
 				 this->vfWorkQueueWithOptions},
 			};
-			PANIC_COND(!patcher.solveMultiple(index, bufferAccessors, address, size),
+			PANIC_COND(!ngSolveMultiple(patcher, index, bufferAccessors, address, size),
 			           "ngreen", "Cannot resolve VF buffer accessors or proxy-context lifecycle");
 			this->vfOSObjectFree = patcher.solveSymbol(KernelPatcher::KernelID,
 				"__ZN8OSObject4freeEv");
 			PANIC_COND(!this->vfOSObjectFree, "ngreen",
 			           "Cannot resolve base destructor for failed VF workqueues");
 
+			if (!icl) {
 			// Pool init returns bool, but this UUID-pinned constructor discarded it
 			// before backing allocation and base setup. The routed System-KC bridge
 			// clears cleanup-sensitive record state, preserves AL in ZF and restores
@@ -673,7 +1062,7 @@ bool TglAccel::processKext(KernelPatcher &patcher, size_t index, mach_vm_address
 				 extendedInit},
 				{"__ZN25IGHardwareExtendedContext4freeEv", extendedFree},
 			};
-			PANIC_COND(!patcher.solveMultiple(index, extendedBounds, address, size) ||
+			PANIC_COND(!ngSolveMultiple(patcher, index, extendedBounds, address, size) ||
 			           extendedFree <= extendedInit ||
 			           !NGIOAccelCommandPool::hasReviewedExtendedInitContract(
 			               reinterpret_cast<const uint8_t *>(extendedInit),
@@ -697,7 +1086,7 @@ bool TglAccel::processKext(KernelPatcher &patcher, size_t index, mach_vm_address
 				 rectListCapacityStart},
 				{"__ZL19IsSurfaceCompressedj", rectListCapacityEnd},
 			};
-			PANIC_COND(!patcher.solveMultiple(
+			PANIC_COND(!ngSolveMultiple(patcher,
 			               index, rectListCapacityBounds, address, size) ||
 			           rectListCapacityEnd <= rectListCapacityStart ||
 			           !NGIOAccelCommandPool::hasReviewedRectListCapacity(
@@ -726,7 +1115,7 @@ bool TglAccel::processKext(KernelPatcher &patcher, size_t index, mach_vm_address
 				{"__ZL25hiz_first_instr_optimizedP24g8_hiz_resolve_cmd_buf_tPK22depth_resolve_params_tbjjjjR22SGfx3dStateDepthBufferR26SGfx3dStateHierDepthBuffery",
 				 resolveHizEnd},
 			};
-			PANIC_COND(!patcher.solveMultiple(
+			PANIC_COND(!ngSolveMultiple(patcher,
 			               index, resolveHizBounds, address, size) ||
 			           resolveHizEnd <= resolveHizStart ||
 			           !NGIOAccelCommandPool::hasReviewedResolveHizCapacity(
@@ -754,7 +1143,7 @@ bool TglAccel::processKext(KernelPatcher &patcher, size_t index, mach_vm_address
 				{"__ZN13IGHardwareGuC15initWithOptionsEP16IntelAccelerator",
 				 gucInit},
 			};
-			PANIC_COND(!patcher.solveMultiple(index, gucFactoryBounds, address, size) ||
+			PANIC_COND(!ngSolveMultiple(patcher, index, gucFactoryBounds, address, size) ||
 			           gucInit <= gucFactory || gucInit - gucFactory > 0x100,
 			           "ngreen", "Invalid VF GuC factory patch bounds");
 			LookupPatchPlus const gucFactoryPatch {
@@ -773,7 +1162,7 @@ bool TglAccel::processKext(KernelPatcher &patcher, size_t index, mach_vm_address
 				{"__ZN15IGMemoryManager12initPagePoolEv", poolInit},
 				{"__ZN15IGMemoryManager4freeEv", managerFree},
 			};
-			PANIC_COND(!patcher.solveMultiple(index, poolBounds, address, size) ||
+			PANIC_COND(!ngSolveMultiple(patcher, index, poolBounds, address, size) ||
 			           managerFree <= poolInit || managerFree - poolInit != 0xcc,
 			           "ngreen", "Invalid VF page-pool init patch bounds");
 			PANIC_COND(!NGVfPagePoolPatch::prefixUnwindPreflight(
@@ -789,7 +1178,7 @@ bool TglAccel::processKext(KernelPatcher &patcher, size_t index, mach_vm_address
 				{"__ZN12IGScheduler419initWithAcceleratorEP22IOGraphicsAccelerator2", schedulerInit},
 				{"__ZN12IGScheduler414waitForGpuIdleEv", schedulerWait},
 			};
-			PANIC_COND(!patcher.solveMultiple(index, schedulerBounds, address, size) ||
+			PANIC_COND(!ngSolveMultiple(patcher, index, schedulerBounds, address, size) ||
 			           schedulerWait <= schedulerInit || schedulerWait - schedulerInit != 0xc2,
 			           "ngreen", "Invalid VF scheduler failed-init patch bounds");
 			PANIC_COND(!NGVfGuCFactoryPatch::schedulerInitPreflight(
@@ -814,7 +1203,7 @@ bool TglAccel::processKext(KernelPatcher &patcher, size_t index, mach_vm_address
 				{"__ZN23IGHardwareBlit2DContext10initializeEv", blit3dBoundsStart},
 				{"__ZN21IGAccelDisplayMachine9MetaClassC1Ev", blit3dBoundsEnd},
 			};
-			PANIC_COND(!patcher.solveMultiple(
+			PANIC_COND(!ngSolveMultiple(patcher,
 			               index, blit3dScratchBounds, address, size) ||
 			           blit3dBoundsEnd <= blit3dBoundsStart ||
 			           blit3dBoundsEnd - blit3dBoundsStart > 0x400,
@@ -843,7 +1232,7 @@ bool TglAccel::processKext(KernelPatcher &patcher, size_t index, mach_vm_address
 				{"__ZN15IGAccelResource16submitCCSResolveEPNS_17ResourceInfoEntryER16IntelAcceleratorP11IGAccelTask20EIntelCCSResolveTypehh", ccsStart},
 				{"__ZN15IGAccelResource24disableRenderCompressionEPNS_17ResourceInfoEntryE", ccsEnd},
 			};
-			PANIC_COND(!patcher.solveMultiple(index, ccsBounds, address, size) ||
+			PANIC_COND(!ngSolveMultiple(patcher, index, ccsBounds, address, size) ||
 			           ccsEnd <= ccsStart || ccsEnd - ccsStart != 0x554,
 			           "ngreen", "Invalid CCS allocation repair bounds");
 			PANIC_COND(!NGVfBlit3dScratchPatch::ccsAllocationPreflight(
@@ -855,7 +1244,9 @@ bool TglAccel::processKext(KernelPatcher &patcher, size_t index, mach_vm_address
 			};
 			PANIC_COND(!ccsAllocationPatch.apply(patcher, ccsStart, ccsEnd - ccsStart),
 			           "ngreen", "Failed to preserve CCS allocation-failure cleanup");
+			}
 
+			if (!icl) {
 			// All eight event-pointer vector grow copies return false when no growth
 			// was needed as well as on allocation failure. Lilu cannot range-select
 			// duplicate symbols, so derive each exact target from unique owner anchors
@@ -886,7 +1277,7 @@ bool TglAccel::processKext(KernelPatcher &patcher, size_t index, mach_vm_address
 				{"__ZN14IGAccelSurface9MetaClassD0Ev", surfaceEventOwnerStart},
 				{"__GLOBAL__sub_I_IGAccelSurface.cpp", surfaceEventOwnerEnd},
 			};
-			PANIC_COND(!patcher.solveMultiple(index, eventOwnerBounds, address, size),
+			PANIC_COND(!ngSolveMultiple(patcher, index, eventOwnerBounds, address, size),
 			           "ngreen", "Invalid VF event-vector owner bounds");
 			const mach_vm_address_t twoDEventGrow = NGEventVector::locateReviewedGrow(
 				twoDEventOwnerStart, twoDEventOwnerEnd, 0xA74);
@@ -931,6 +1322,7 @@ bool TglAccel::processKext(KernelPatcher &patcher, size_t index, mach_vm_address
 			PANIC_COND(!routeExactMultiple(patcher, eventGrowRoutes),
 			           "ngreen", "Failed to guard VF event-vector growth");
 			SYSLOG("ngreen", "V274: guarded all eight VF event-vector growth copies");
+			}
 			KernelPatcher::RouteRequest workQueueInitRoute[] = {
 				{"__ZN22IGHardwareGuCWorkQueue19initWithAcceleratorEP22IOGraphicsAccelerator2jP37UK_GEN11_SCHED_PROCESS_DESCRIPTOR_REC",
 				 vfWorkQueueInit, this->oVfWorkQueueInit},
@@ -939,7 +1331,7 @@ bool TglAccel::processKext(KernelPatcher &patcher, size_t index, mach_vm_address
 				{"__ZN21IGHardwareGuCCTBuffer4freeEv",
 				 vfCtbFree, this->oVfCtbFree},
 			};
-			PANIC_COND(!patcher.routeMultiple(index, workQueueInitRoute, address, size),
+			PANIC_COND(!ngRouteMultiple(patcher, index, workQueueInitRoute, address, size),
 			           "ngreen", "Failed to install VF workqueue allocation unwind");
 			// Preserve Apple's complete event-source and callback lifecycle.  Its
 			// Gen11 virtual-MMIO path is the native TGL/ADL/RPL VF protocol; only
@@ -949,7 +1341,7 @@ bool TglAccel::processKext(KernelPatcher &patcher, size_t index, mach_vm_address
 				{"__ZN17IGInterruptBridge6enableEv", irqEnable},
 				{"__ZN17IGInterruptBridge7disableEv", irqDisable},
 			};
-			PANIC_COND(!patcher.solveMultiple(index, irqLifecycle, address, size),
+			PANIC_COND(!ngSolveMultiple(patcher, index, irqLifecycle, address, size),
 			           "ngreen", "Cannot resolve VF IRQ lifecycle");
 			this->vfInterruptBridgeEnable = irqEnable;
 			this->vfInterruptBridgeDisable = irqDisable;
@@ -961,7 +1353,7 @@ bool TglAccel::processKext(KernelPatcher &patcher, size_t index, mach_vm_address
 				{"__ZN18IGGarbageCollector6enableEv", this->vfGarbageCollectorEnable},
 				{"__ZN18IGGarbageCollector7disableEv", this->vfGarbageCollectorDisable},
 			};
-			PANIC_COND(!patcher.solveMultiple(index, gcLifecycle, address, size),
+			PANIC_COND(!ngSolveMultiple(patcher, index, gcLifecycle, address, size),
 			           "ngreen", "Cannot resolve VF garbage collector lifecycle");
 			if (gVfUsesMemoryIrq) {
 				mach_vm_address_t irqEnableRegs = 0, irqDisableRegs = 0;
@@ -969,7 +1361,7 @@ bool TglAccel::processKext(KernelPatcher &patcher, size_t index, mach_vm_address
 					{"__ZN17IGInterruptBridge16enableInterruptsEv", irqEnableRegs},
 					{"__ZN17IGInterruptBridge17disableInterruptsEv", irqDisableRegs},
 				};
-				PANIC_COND(!patcher.solveMultiple(index, irqBounds, address, size) ||
+				PANIC_COND(!ngSolveMultiple(patcher, index, irqBounds, address, size) ||
 				           irqEnableRegs <= irqEnable || irqDisableRegs <= irqDisable ||
 				           irqEnableRegs - irqEnable > 0x400 ||
 				           irqDisableRegs - irqDisable > 0x400,
@@ -999,8 +1391,9 @@ bool TglAccel::processKext(KernelPatcher &patcher, size_t index, mach_vm_address
 				{"__ZN16IntelAccelerator22SafeForceWakeInterruptEbj", wrapSafeForceWake},
 				{"__ZN16IntelAccelerator26SafeForceWakeMultithreadedEbjj", forceWake},
 			};
-			PANIC_COND(!patcher.routeMultiple(index, vfWakeRoutes, address, size),
+			PANIC_COND(!ngRouteMultiple(patcher, index, vfWakeRoutes, address, size),
 			           "ngreen", "Failed to isolate VF force-wake entry points");
+			if (!icl) {
 
 			// The VF has no physical framebuffer by design. Keep Apple's complete
 			// standalone fallback, but make its waitForMatchingService lookup
@@ -1012,7 +1405,7 @@ bool TglAccel::processKext(KernelPatcher &patcher, size_t index, mach_vm_address
 				{"__ZN16IntelAccelerator23initHardwareWorkaroundsEv",
 				 fbRegistrationEnd},
 			};
-			PANIC_COND(!patcher.solveMultiple(
+			PANIC_COND(!ngSolveMultiple(patcher,
 			               index, fbRegistrationBounds, address, size) ||
 			           fbRegistrationEnd <= fbRegistration ||
 			           fbRegistrationEnd - fbRegistration > 0x300,
@@ -1044,7 +1437,7 @@ bool TglAccel::processKext(KernelPatcher &patcher, size_t index, mach_vm_address
 				{"__ZN13IGHardwareGuC15acquireDoorbellEP35UK_GEN11_GUC_CONTEXT_DESCRIPTOR_RECb",
 				 doorbellReadEnd},
 			};
-			PANIC_COND(!patcher.solveMultiple(
+			PANIC_COND(!ngSolveMultiple(patcher,
 			               index, doorbellReadBounds, address, size) ||
 			           doorbellReadEnd <= doorbellReadStart ||
 			           doorbellReadEnd - doorbellReadStart > 0x100,
@@ -1057,6 +1450,7 @@ bool TglAccel::processKext(KernelPatcher &patcher, size_t index, mach_vm_address
 			               doorbellReadEnd - doorbellReadStart),
 			           "ngreen", "Failed to replace VF DISTRDB read");
 			SYSLOG("ngreen", "V229: replaced physical DISTRDB read before GuC routing");
+			}
 		}
 
 		if (vfActive) {
@@ -1074,9 +1468,10 @@ bool TglAccel::processKext(KernelPatcher &patcher, size_t index, mach_vm_address
 				{"__ZN10IGPagePool14PageDescriptor7releaseEv",
 				 this->vfPageDescriptorRelease},
 			};
-			PANIC_COND(!patcher.solveMultiple(
+			PANIC_COND(!ngSolveMultiple(patcher,
 			               index, pageTableRollback, address, size), "ngreen",
 			           "Cannot resolve VF page-table rollback boundary");
+			if (!icl) {
 
 			// Tahoe's base IGMemoryManager::init reaches the TGL eDRAM detector
 			// through vtable slot 0x148 after the global GGTT is live.  The V320
@@ -1093,7 +1488,7 @@ bool TglAccel::processKext(KernelPatcher &patcher, size_t index, mach_vm_address
 				{"__ZN15IGMemoryManager16initDeviceMemoryEv",
 				 memoryManagerInitEnd},
 			};
-			PANIC_COND(!patcher.solveMultiple(
+			PANIC_COND(!ngSolveMultiple(patcher,
 			               index, memoryManagerInitBounds, address, size) ||
 			           memoryManagerInitEnd - memoryManagerInit != 0x232,
 			           "ngreen", "Changed VF memory-manager init boundary");
@@ -1115,7 +1510,9 @@ bool TglAccel::processKext(KernelPatcher &patcher, size_t index, mach_vm_address
 			               memoryManagerInitEnd - memoryManagerInit), "ngreen",
 			           "Failed to close the VF eDRAM dispatch edge");
 			SYSLOG("ngreen", "V321: bypassed physical TGL eDRAM dispatch at memory-manager init");
+			}
 
+			if (!icl) {
 			// Tahoe's native IntelAccelerator::start publishes the service
 			// synchronously after engine/CTB setup but before it returns to this
 			// driver's outer lifecycle wrapper.  That lets matching clients enter
@@ -1130,7 +1527,7 @@ bool TglAccel::processKext(KernelPatcher &patcher, size_t index, mach_vm_address
 				{"__ZN16IntelAccelerator5startEP9IOService", acceleratorStart},
 				{"__ZN16IntelAccelerator10initIdVarsEv", acceleratorStartEnd},
 			};
-			PANIC_COND(!patcher.solveMultiple(
+			PANIC_COND(!ngSolveMultiple(patcher,
 			               index, acceleratorStartBounds, address, size) ||
 			           acceleratorStartEnd - acceleratorStart != 0x924,
 			           "ngreen", "Changed VF accelerator start publication boundary");
@@ -1172,6 +1569,7 @@ bool TglAccel::processKext(KernelPatcher &patcher, size_t index, mach_vm_address
 			LookupPatchPlus const keepCcsPatch {activeKext, keepCcsFind, keepCcsReplace, 1};
 			const bool dropped = keepCcsPatch.apply(patcher, acceleratorStart, acceleratorStartEnd - acceleratorStart);
 			SYSLOG("ngreen", "V347: drop CCS0 from the engine mask: %d", dropped);
+			}
 
 			// The exact V335 media panic reached Tahoe's native
 			// calculateIOSurfaceDeviceCacheVRAMBytes with a non-zero plane
@@ -1183,6 +1581,7 @@ bool TglAccel::processKext(KernelPatcher &patcher, size_t index, mach_vm_address
 			// sparse-plane shape as the existing fallback.  This patch is inside
 			// the classified-VF block, so PF and non-target devices retain the
 			// untouched Apple implementation.
+			if (!icl) {
 			mach_vm_address_t surfaceBytesStart = 0;
 			mach_vm_address_t surfaceBytesEnd = 0;
 			KernelPatcher::SolveRequest surfaceBytesBounds[] = {
@@ -1190,7 +1589,7 @@ bool TglAccel::processKext(KernelPatcher &patcher, size_t index, mach_vm_address
 				 surfaceBytesStart},
 				{"__ZN15IGAccelResource14getLevelOffsetEhhPi", surfaceBytesEnd},
 			};
-			PANIC_COND(!patcher.solveMultiple(
+			PANIC_COND(!ngSolveMultiple(patcher,
 			               index, surfaceBytesBounds, address, size) ||
 			           surfaceBytesEnd - surfaceBytesStart != 0xb68,
 			           "ngreen", "Changed VF IOSurface cache-size boundary");
@@ -1230,6 +1629,7 @@ bool TglAccel::processKext(KernelPatcher &patcher, size_t index, mach_vm_address
 			               surfaceBytesEnd - surfaceBytesStart), "ngreen",
 			           "Failed to guard sparse VF IOSurface plane divisors");
 			SYSLOG("ngreen", "V338: admitted sparse VF IOSurface plane through native surface-level fallback");
+			}
 
 			KernelPatcher::RouteRequest requests[] = {
 			// Tahoe's signed TGL VADriver asks selector 0xb for IntelHwCapsInfo
@@ -1522,7 +1922,7 @@ bool TglAccel::processKext(KernelPatcher &patcher, size_t index, mach_vm_address
 			 
 			};
 			SYSLOG("ngreen", "V165: routing %zu VF accelerator symbols", sizeof(requests)/sizeof(requests[0]));
-			PANIC_COND(!patcher.routeMultiple(index, requests, address, size),
+			PANIC_COND(!ngRouteMultiple(patcher, index, requests, address, size),
 				"ngreen", "Failed to route VF accelerator symbols");
 			SYSLOG("ngreen", "V165: VF accelerator symbols routed OK");
 		}
@@ -1533,7 +1933,7 @@ bool TglAccel::processKext(KernelPatcher &patcher, size_t index, mach_vm_address
 				{"__ZN16IntelAccelerator4stopEP9IOService", acceleratorStop,
 				 this->oAcceleratorStop},
 			};
-			PANIC_COND(!patcher.routeMultiple(index, startRoute, address, size),
+			PANIC_COND(!ngRouteMultiple(patcher, index, startRoute, address, size),
 			           "ngreen", "Cannot admit pinned accelerator without lifecycle routes");
 			SYSLOG("ngreen", "V242: Hooked IntelAccelerator start/stop lifecycle");
 		}
@@ -1649,13 +2049,16 @@ bool TglAccel::processKext(KernelPatcher &patcher, size_t index, mach_vm_address
 				{"__ZN16IntelAccelerator17signalStampUpdateERK8IGBitSetILm64EE",
 				 vfSignalStampUpdate, this->oVfSignalStampUpdate},
 			};
-			PANIC_COND(!patcher.routeMultiple(index, firmwareRoute, address, size), "ngreen", "Failed to route VF GuC firmware transport");
+			PANIC_COND(!ngRouteMultiple(patcher, index, firmwareRoute, address, size), "ngreen", "Failed to route VF GuC firmware transport");
+			// ICL: processCommandBuffer also drops the locked state heaps (vfIclDropHeaps).
 			KernelPatcher::RouteRequest submitProbes[] = {
-				{"__ZN19IGAccelCommandQueue20processCommandBufferEjj", vfSubmitProbe<0>, gVfSubmitProbeOrg[0]},
+				ngKext == NGKext::ICL ?
+					KernelPatcher::RouteRequest {"__ZN19IGAccelCommandQueue20processCommandBufferEjj", vfIclProcessCommandBuffer, gOrgIclProcessCB} :
+					KernelPatcher::RouteRequest {"__ZN19IGAccelCommandQueue20processCommandBufferEjj", vfSubmitProbe<0>, gVfSubmitProbeOrg[0]},
 				{"__ZN18IGAccelFIFOChannel12submitBufferEP24IOAccelCommandDescriptor", vfSubmitProbe<1>, gVfSubmitProbeOrg[1]},
 				{"__ZN19IGAccelCommandQueue19endCoalescedSegmentEv", vfSubmitProbe<2>, gVfSubmitProbeOrg[2]},
 			};
-			SYSLOG("ngreen", "V354: submit probes routed %d", patcher.routeMultiple(index, submitProbes, address, size));
+			SYSLOG("ngreen", "V354: submit probes routed %d", ngRouteMultiple(patcher, index, submitProbes, address, size));
 			patcher.clearError();
 
 			if (gVfUsesMemoryIrq) {
@@ -1676,7 +2079,7 @@ bool TglAccel::processKext(KernelPatcher &patcher, size_t index, mach_vm_address
 					{"__ZN12IGScheduler417disableInterruptsEv",
 					 vfDisableInterrupts},
 				};
-				PANIC_COND(!patcher.routeMultiple(
+				PANIC_COND(!ngRouteMultiple(patcher,
 				               index, memoryIrqRoutes, address, size), "ngreen",
 				           "Failed to route VF memory-IRQ transport");
 			} else {
@@ -1690,7 +2093,7 @@ bool TglAccel::processKext(KernelPatcher &patcher, size_t index, mach_vm_address
 					{"__ZN12IGScheduler422disableErrorInterruptsEv",
 					 vfSuppressPhysicalErrorInterrupts},
 				};
-				PANIC_COND(!patcher.routeMultiple(
+				PANIC_COND(!ngRouteMultiple(patcher,
 				               index, virtualMmioIrqRoutes, address, size), "ngreen",
 				           "Failed to isolate VF physical engine error interrupts");
 			}
@@ -1699,7 +2102,7 @@ bool TglAccel::processKext(KernelPatcher &patcher, size_t index, mach_vm_address
 		// V237: IGHardwareGuCCTBuffer::initWithAccelerator directly accesses the
 		// PF-owned 0xCEE8 register.  Remove the complete write/read/poll sequence
 		// only on a verified VF. Physical hardware retains its native CT ABI.
-		if (vfActive) {
+		if (vfActive && !icl) {
 			// Resolve every native body that a VF still enters, including bodies
 			// captured as originals by a wrapper. Fully replaced routines are not
 			// mutated: their entry routes are the isolation boundary. Each live
@@ -1724,7 +2127,7 @@ bool TglAccel::processKext(KernelPatcher &patcher, size_t index, mach_vm_address
 				{"__ZN13IGHardwareGuC16releaseUkContextEj", releaseUkContext},
 				{"__ZN13IGHardwareGuC13isContextIdleEj", releaseUkContextEnd},
 			};
-			PANIC_COND(!patcher.solveMultiple(index, tlbPatchBounds,
+			PANIC_COND(!ngSolveMultiple(patcher, index, tlbPatchBounds,
 			                                      address, size) ||
 			           workQueueInitEnd <= workQueueInit ||
 			           workQueueInitEnd - workQueueInit > 0x200 ||
@@ -1774,6 +2177,7 @@ bool TglAccel::processKext(KernelPatcher &patcher, size_t index, mach_vm_address
 
 		}
 
+		if (!icl) {
 		// Keep IGAccelDevice::deviceStart native, including failure propagation.
 
 		// Admit exactly the 0x9a49 compatibility identity. The old patch removed
@@ -1792,7 +2196,7 @@ bool TglAccel::processKext(KernelPatcher &patcher, size_t index, mach_vm_address
 			{"__ZN16IntelAccelerator5probeEP9IOServicePi", probeStart},
 			{"__ZN16IntelAccelerator18encodeFailureStackE15IGFailureReason", probeEnd},
 		};
-		PANIC_COND(!patcher.solveMultiple(index, probeBounds, address, size) ||
+		PANIC_COND(!ngSolveMultiple(patcher, index, probeBounds, address, size) ||
 		           probeEnd <= probeStart || probeEnd - probeStart > 0x800,
 		           "ngreen", "Invalid IntelAccelerator::probe patch bounds");
 		LookupPatchPlus const patchesAlways[] = {
@@ -1844,7 +2248,7 @@ bool TglAccel::processKext(KernelPatcher &patcher, size_t index, mach_vm_address
 				{"__ZN16IntelAccelerator10getGPUInfoEv", gpuInfoStart},
 				{"__ZN16IntelAccelerator14teardownDeviceEP11IOPCIDevice", gpuInfoEnd},
 			};
-			PANIC_COND(!patcher.solveMultiple(index, gpuInfoBounds,
+			PANIC_COND(!ngSolveMultiple(patcher, index, gpuInfoBounds,
 			                                      address, size) ||
 			           gpuInfoEnd <= gpuInfoStart ||
 			           gpuInfoEnd - gpuInfoStart > 0x1000,
@@ -1886,7 +2290,7 @@ bool TglAccel::processKext(KernelPatcher &patcher, size_t index, mach_vm_address
 					 rectListStart},
 					{"__ZL19IsSurfaceCompressedj", rectListEnd},
 				};
-				PANIC_COND(!patcher.solveMultiple(
+				PANIC_COND(!ngSolveMultiple(patcher,
 				               index, rectListBounds, address, size) ||
 				           rectListEnd <= rectListStart ||
 				           rectListEnd - rectListStart > 0x3000,
@@ -1920,11 +2324,30 @@ bool TglAccel::processKext(KernelPatcher &patcher, size_t index, mach_vm_address
 				SYSLOG("ngreen", "V52: TGL generation — skipping later-gen unaligned-store patches");
 			}
 		}
+		} else {
+			if (!vfActive || !ngApplyIclPatches(patcher, index, address, size))
+				return disable("Cannot apply ICL payload patches");
+			KernelPatcher::RouteRequest iclRoutes[] = {
+				{"__ZN16IntelAccelerator13setPowerStateEmP9IOService", vfSetPowerState},
+				{"__ZN21IGAccelDisplayMachine21displayModeWillChangeEv", vfDisplayModeWillChange},
+				{"__ZN21IGAccelDisplayMachine20displayModeDidChangeEv", vfDisplayModeChange},
+				{"__ZN31IGHardwarePerProcessPageTable648mapRangeERK14IGAddressRangeyy", vfIclPpgttMap, gOrgIclPpgttMap},
+				{"__ZN31IGHardwarePerProcessPageTable6410remapRangeERK14IGAddressRangeyy", vfIclPpgttRemap, gOrgIclPpgttRemap},
+				{"__ZN31IGHardwarePerProcessPageTable6413mapRangeDummyERK14IGAddressRangey", vfIclPpgttDummy, gOrgIclPpgttDummy},
+				{"__ZN15IGAccelResource12get_tex_dataEPyPj", vfIclTexData, gOrgIclTexData},
+			};
+			PANIC_COND(!patcher.routeMultiple(index, iclRoutes, address, size), "ngreen",
+				"Cannot route ICL accelerator power/display-mode transitions");
+		}
 
 		SYSLOG("ngreen", "Loaded AppleIntelTGLGraphics! path=%s generation=%s",
 			   vfActive ? "VF" : "physical",
 			   tglGeneration ? "TGL native topology" :
 			   "later-gen compatibility topology");
+		if (icl) {
+			SYSLOG("ngreen", "ICL accelerator patched; native personality matches");
+			return true;
+		}
 		// Adding a personality can start matching immediately. Publish only
 		// after this payload's required routes and patches have been installed.
 		const char *bundleId = activeKext == &kextG11HWTA ?
@@ -2026,11 +2449,11 @@ bool TglAccel::IGAccelTaskIsKernelGPUTask(const void *that)
 		return original;
 
 	void *task = const_cast<void *>(that);
-	void *accelerator = getMember<void *>(task, 0x10);
+	void *accelerator = getMember<void *>(task, NG_OFF(IGAccelTask, 0x10));
 	if (accelerator == nullptr)
 		return original;
 
-	void *kernelTask = getMember<void *>(accelerator, 0x150);
+	void *kernelTask = getMember<void *>(accelerator, NG_OFF(IntelAccelerator, 0x150));
 	if (NGVfSubmission::bootstrapKernelTask(original, virtualDevice, true, true,
 	                                       kernelTask != nullptr)) {
 		SYSLOG("ngreen", "V214: bootstrapping first VF task from Global GTT");
@@ -2511,7 +2934,7 @@ bool TglAccel::start(void *that, void *provider)
 		vfMarkProtocolFault("VF cannot disable mandatory GuC firmware scheduling");
 		return false;
 	}
-	if (vfActive && (getMember<uint8_t>(that, 0x1190) &
+	if (vfActive && (getMember<uint8_t>(that, NG_OFF(IntelAccelerator, 0x1190)) &
 	                 kVfLegacyPageOwnershipFlag)) {
 		vfMarkProtocolFault(
 			"VF exposes unsupported legacy page-ownership/async-slice mode");
@@ -2569,6 +2992,32 @@ bool TglAccel::start(void *that, void *provider)
 	}
 	SYSLOG("ngreen", "Accelerator scheduler=%d path=%s", scheduler,
 	       vfActive ? "VF GuC" : "physical");
+
+	// The TGL path publishes its own personality clone with TelemetryDisable
+	// set; the ICL personality is native, so set it on the instance instead.
+	if (ngKext == NGKext::ICL) {
+		auto *native = OSDynamicCast(OSDictionary, service->getProperty("Development"));
+		auto *development = native ? OSDictionary::withDictionary(native) : OSDictionary::withCapacity(1);
+		auto *one = OSNumber::withNumber(1ULL, 32);
+		const bool telemetryDisabled = development && one && development->setObject("TelemetryDisable", one) &&
+			service->setProperty("Development", development);
+		// Gen12 compression needs the AUX translation table, which the VF
+		// never programs: no compressed IOSurfaces.
+		service->setProperty("AllowIOSurfaceRenderCompression", 0ULL, 32);
+		OSSafeReleaseNULL(one);
+		OSSafeReleaseNULL(development);
+		if (!telemetryDisabled) {
+			vfMarkProtocolFault("cannot disable ICL telemetry");
+			return false;
+		}
+		// Phase 2: Metal loads the NootedGreen front bundle
+		// (/Library/GPUBundles), which wraps Apple's ICL driver and translates
+		// its Gen11 kernels for Gen12.
+		if (checkKernelArgument("-ngiclfront")) {
+			service->setProperty("MetalPluginName", "NootedGreenICLMTLDriver");
+			SYSLOG("ngreen", "ICL: MetalPluginName -> NootedGreenICLMTLDriver");
+		}
+	}
 
 	if (vfActive) {
 		auto *zero = OSNumber::withNumber(0ULL, 32);
@@ -2675,7 +3124,7 @@ void TglAccel::acceleratorStop(void *that, void *provider)
 		           gVfStopMemoryManagerThread,
 			"ngreen", "Native VF stop found a stale memory-manager hold");
 		auto *stopMemoryManager =
-			getMember<OSObject *>(that, 0x1260);
+			getMember<OSObject *>(that, NG_OFF(IntelAccelerator, 0x1260));
 		if (stopMemoryManager) {
 			stopMemoryManager->retain();
 			gVfStopMemoryManager = stopMemoryManager;
@@ -2700,7 +3149,7 @@ void TglAccel::acceleratorStop(void *that, void *provider)
 				PANIC_COND(gVfStopMemoryManager != stopMemoryManager ||
 				           gVfStopMemoryManagerAccelerator != that ||
 				           gVfStopMemoryManagerThread != IOThreadSelf() ||
-				           getMember<void *>(that, 0x1260) != nullptr,
+				           getMember<void *>(that, NG_OFF(IntelAccelerator, 0x1260)) != nullptr,
 					"ngreen", "Native VF stop returned with inconsistent memory-manager hold");
 				PANIC_COND(!vfEnsurePageTableUpdateLock(), "ngreen",
 					"Cannot close skipped VF base-stop memory-manager hold");
@@ -2708,10 +3157,10 @@ void TglAccel::acceleratorStop(void *that, void *provider)
 				// Restore the native release-before-clear invariant for the
 				// deferred final reference as well.  The original release could
 				// not call free while our extra retain was outstanding.
-				getMember<OSObject *>(that, 0x1260) = stopMemoryManager;
+				getMember<OSObject *>(that, NG_OFF(IntelAccelerator, 0x1260)) = stopMemoryManager;
 				OSSynchronizeIO();
 				stopMemoryManager->release();
-				getMember<OSObject *>(that, 0x1260) = nullptr;
+				getMember<OSObject *>(that, NG_OFF(IntelAccelerator, 0x1260)) = nullptr;
 				gVfStopMemoryManager = nullptr;
 				gVfStopMemoryManagerAccelerator = nullptr;
 				gVfStopMemoryManagerThread = nullptr;
@@ -2724,7 +3173,7 @@ void TglAccel::acceleratorStop(void *that, void *provider)
 					"ngreen", "Inherited VF base stop left partial memory-manager hold state");
 			}
 		}
-		PANIC_COND(getMember<IOTimerEventSource *>(that, 0x1460) != nullptr,
+		PANIC_COND(getMember<IOTimerEventSource *>(that, NG_OFF(IntelAccelerator, 0x1460)) != nullptr,
 			"ngreen", "Native VF stop returned with a live DPSM timer owner");
 		if (!provider) {
 			PANIC_COND(!NGVfIrqGate::closed(gVfExternalProducerGate) ||
@@ -2897,7 +3346,7 @@ int TglAccel::vfEventMachineFinishAllStamps(void *that)
 	PANIC_COND(!callback || !callback->oVfEventMachineFinishAllStamps,
 		"ngreen", "Missing native event-machine finish trampoline");
 	const bool vfOwner = gVfIdentity == VfIdentity::Virtual &&
-		gVfAccelerator && that == getMember<void *>(gVfAccelerator, 0x380);
+		gVfAccelerator && that == getMember<void *>(gVfAccelerator, NG_OFF(IntelAccelerator, 0x380));
 	if (vfOwner)
 		SYSLOG("ngreen", "V318: inherited VF finishAllStamps enter");
 	const int result = FunctionCast(vfEventMachineFinishAllStamps,
@@ -2912,7 +3361,7 @@ void TglAccel::vfEventMachineStop(void *that)
 	PANIC_COND(!callback || !callback->oVfEventMachineStop,
 		"ngreen", "Missing native event-machine stop trampoline");
 	const bool vfOwner = gVfIdentity == VfIdentity::Virtual &&
-		gVfAccelerator && that == getMember<void *>(gVfAccelerator, 0x380);
+		gVfAccelerator && that == getMember<void *>(gVfAccelerator, NG_OFF(IntelAccelerator, 0x380));
 	if (vfOwner)
 		SYSLOG("ngreen", "V318: inherited VF event-machine stop enter");
 	FunctionCast(vfEventMachineStop, callback->oVfEventMachineStop)(that);
@@ -2939,15 +3388,15 @@ int TglAccel::vfTelemetryInitWithAccelerator(void *that, void *accelerator,
 	// leave both OA reference counters and all mapped-buffer pointers zero. The
 	// native destructor's finalizeOaBuffer() zero-counter fast path then performs
 	// no register access and no release of fabricated storage.
-	getMember<void *>(that, 0x258) = accelerator;
-	getMember<void *>(that, 0x2D8) = accelerator;
-	getMember<void *>(that, 0x228) = getMember<void *>(accelerator, 0xE00);
-	getMember<uint32_t>(that, 0x2A0) = 0;
-	getMember<uint32_t>(that, 0x10) = 1;
-	getMember<uint32_t>(that, 0x0C) = options;
-	getMember<uint64_t>(that, 0x230) = 1;
-	getMember<uint32_t>(that, 0x30C) = 0;
-	getMember<uint32_t>(that, 0x310) = 0;
+	getMember<void *>(that, NG_OFF(IGTelemetryManager, 0x258)) = accelerator;
+	getMember<void *>(that, NG_OFF(IGTelemetryManager, 0x2D8)) = accelerator;
+	getMember<void *>(that, NG_OFF(IGTelemetryManager, 0x228)) = getMember<void *>(accelerator, NG_OFF(IntelAccelerator, 0xE00));
+	getMember<uint32_t>(that, NG_OFF(IGTelemetryManager, 0x2A0)) = 0;
+	getMember<uint32_t>(that, NG_OFF(IGTelemetryManager, 0x10)) = 1;
+	getMember<uint32_t>(that, NG_OFF(IGTelemetryManager, 0x0C)) = options;
+	getMember<uint64_t>(that, NG_OFF(IGTelemetryManager, 0x230)) = 1;
+	getMember<uint32_t>(that, NG_OFF(IGTelemetryManager, 0x30C)) = 0;
+	getMember<uint32_t>(that, NG_OFF(IGTelemetryManager, 0x310)) = 0;
 	return 0;
 }
 
@@ -3045,12 +3494,12 @@ void TglAccel::vfTelemetryUsageAlloc(void *that)
 		return;
 	// Preserve initWithAcceleratorAndStampIndex()'s supported allocation-failure
 	// state without paying for 64 per-stamp GPU and metadata buffers on a VF.
-	getMember<void *>(that, 0x68) = nullptr;
-	getMember<void *>(that, 0x70) = nullptr;
-	getMember<uint32_t>(that, 0x78) = 0;
-	getMember<uint64_t>(that, 0x80) = 0;
-	getMember<void *>(that, 0x88) = nullptr;
-	getMember<uint32_t>(that, 0x90) = 0;
+	getMember<void *>(that, NG_OFF(IGTelemetryUsage, 0x68)) = nullptr;
+	getMember<void *>(that, NG_OFF(IGTelemetryUsage, 0x70)) = nullptr;
+	getMember<uint32_t>(that, NG_OFF(IGTelemetryUsage, 0x78)) = 0;
+	getMember<uint64_t>(that, NG_OFF(IGTelemetryUsage, 0x80)) = 0;
+	getMember<void *>(that, NG_OFF(IGTelemetryUsage, 0x88)) = nullptr;
+	getMember<uint32_t>(that, NG_OFF(IGTelemetryUsage, 0x90)) = 0;
 }
 
 void TglAccel::vfTelemetryUsageLog(void *that, void *context, uint64_t timestamp)
@@ -3137,8 +3586,8 @@ void TglAccel::vfDisableEdramProbe(void *that)
 {
 	if (!that)
 		return;
-	getMember<uint8_t>(that, 0x20) = 0;
-	getMember<uint8_t>(that, 0x21) = 0;
+	getMember<uint8_t>(that, NG_OFF(IntelTGLMemoryManager, 0x20)) = 0;
+	getMember<uint8_t>(that, NG_OFF(IntelTGLMemoryManager, 0x21)) = 0;
 	SYSLOG("ngreen", "V321: suppressed independent TGL eDRAM probe");
 }
 
@@ -3172,8 +3621,8 @@ bool TglAccel::vfInitStampAndScratchPages(void *that)
 	if (stage != 0)
 		SYSLOG("ngreen", "V316: task stage=%d stamp-scratch return=%d scratch=%p stamp=%p",
 		       static_cast<int>(stage), initialized,
-		       getMember<void *>(that, 0x280),
-		       getMember<void *>(that, 0x288));
+		       getMember<void *>(that, NG_OFF(IGAccelTask, 0x280)),
+		       getMember<void *>(that, NG_OFF(IGAccelTask, 0x288)));
 	return initialized;
 }
 
@@ -3223,7 +3672,7 @@ void *TglAccel::igAccelTaskWithOptions(void *that)
 	}
 	if (vfTask)
 		IORecursiveLockLock(gVfPageTableUpdateLock);
-	if (vfTask && getMember<void *>(that, 0x150) == nullptr) {
+	if (vfTask && getMember<void *>(that, NG_OFF(IGAccelTask, 0x150)) == nullptr) {
 		if (callback->igAccelTaskCounter == 0) {
 			SYSLOG("ngreen", "V216: bootstrap task counter symbol is unavailable; refusing unsafe allocation");
 			IORecursiveLockUnlock(gVfPageTableUpdateLock);
@@ -3293,7 +3742,7 @@ bool TglAccel::vfInitScheduler(void *scheduler, uint32_t options,
 		return false;
 	// Native base init ignores addEventSource's result. The pinned default
 	// timer constructor and effective getter let us verify actual attachment.
-	auto *timer = getMember<IOTimerEventSource *>(scheduler, 0x448);
+	auto *timer = getMember<IOTimerEventSource *>(scheduler, NG_OFF(IGScheduler4, 0x448));
 	auto *expected = static_cast<IOService *>(accelerator)->getWorkLoop();
 	if (!timer || !expected) {
 		vfMarkProtocolFault("VF native scheduler success has incomplete timer ownership");
@@ -3319,7 +3768,7 @@ void *TglAccel::vfCreateScheduler(void *accelerator)
 	if (!accelerator || !callback || !callback->originalSchedulerCreate)
 		return nullptr;
 	const uint32_t schedulerType =
-		(getMember<uint32_t>(accelerator, 0x1190) >> 23) & 7U;
+		(getMember<uint32_t>(accelerator, NG_OFF(IntelAccelerator, 0x1190)) >> (ngKext == NGKext::TGL ? 23 : 22)) & 7U;
 	if (schedulerType != 4U) {
 		vfMarkProtocolFault("VF final native scheduler selection is not GuC type 4");
 		return nullptr;
@@ -3463,8 +3912,8 @@ bool TglAccel::vfDeferFilterInterruptEventSource(void *that)
 	// initInterruptBridge has not published the bridge globally yet. Its native
 	// free() explicitly accepts a null +0x20 source, so returning success here
 	// preserves rollback ownership without opening MSI or PCI bus mastering.
-	if (getMember<uint8_t>(that, 0x8AA) != 0 ||
-	    getMember<void *>(that, 0x20) != nullptr) {
+	if (getMember<uint8_t>(that, NG_OFF(IGInterruptBridge, 0x8AA)) != 0 ||
+	    getMember<void *>(that, NG_OFF(IGInterruptBridge, 0x20)) != nullptr) {
 		vfMarkProtocolFault("VF local interrupt source was already published before HWS");
 		return false;
 	}
@@ -3473,8 +3922,15 @@ bool TglAccel::vfDeferFilterInterruptEventSource(void *that)
 	return true;
 }
 
+// startGraphicsEngine is also the display machine's displayModeDidChange
+// handler; the ICL family display machine calls it on every mode change and
+// panics on false. Once the VF engine is up there is nothing to redo.
+static bool gVfEngineStarted;
+
 bool TglAccel::startGraphicsEngine(void *that)
 {
+	if (gVfEngineStarted)
+		return true;
 	// This replacement is installed only for a classified VF. Ring power,
 	// reset and legacy execlist state belong to the PF, but the native tail of
 	// IntelAccelerator::startGraphicsEngine first enters the scheduler firmware
@@ -3506,12 +3962,12 @@ bool TglAccel::startGraphicsEngine(void *that)
 	// registers the translated modern CTB. Requiring complete transport readiness
 	// before this call created an impossible circular precondition and made every
 	// otherwise-valid VF start return failure 0x214.
-	auto *scheduler = getMember<void *>(that, 0x1250);
+	auto *scheduler = getMember<void *>(that, NG_OFF(IntelAccelerator, 0x1250));
 	if (!scheduler) {
 		vfMarkProtocolFault("missing VF scheduler before firmware initialization");
 		return false;
 	}
-	auto *interruptBridge = getMember<void *>(that, 0x1248);
+	auto *interruptBridge = getMember<void *>(that, NG_OFF(IntelAccelerator, 0x1248));
 	if (!interruptBridge) {
 		vfMarkProtocolFault("missing VF interrupt bridge during engine start");
 		return false;
@@ -3525,15 +3981,15 @@ bool TglAccel::startGraphicsEngine(void *that)
 		// IOPCIFamily factory can turn on PCI bus mastering. Tahoe allocates only
 		// bits present in accelerator+0x1300; requiring all six fabricates engines
 		// that are absent from the runtime topology.
-		if (getMember<uint8_t>(interruptBridge, 0x8AA) != 0 ||
-		    getMember<void *>(interruptBridge, 0x20) != nullptr ||
+		if (getMember<uint8_t>(interruptBridge, NG_OFF(IGInterruptBridge, 0x8AA)) != 0 ||
+		    getMember<void *>(interruptBridge, NG_OFF(IGInterruptBridge, 0x20)) != nullptr ||
 		    !callback->vfSharedMappedBufferGetVirtualAddress ||
 		    !callback->vfMappedBufferGetGPUVirtualAddress) {
 			vfMarkProtocolFault("VF deferred interrupt source preconditions are incomplete");
 			return false;
 		}
-		const uint64_t engineMask = getMember<uint64_t>(that, 0x1300);
-		if (engineMask == 0 || (engineMask & ~0x3FULL) != 0) {
+		const uint64_t engineMask = getMember<uint64_t>(that, NG_OFF(IntelAccelerator, 0x1300));
+		if (engineMask == 0 || (engineMask & ~(ngKext == NGKext::TGL ? 0x3FULL : 0x1FULL)) != 0) {
 			SYSLOG("ngreen", "V318: invalid native HWS engine mask=0x%llx",
 			       static_cast<unsigned long long>(engineMask));
 			vfMarkProtocolFault("VF native HWS engine mask is invalid");
@@ -3548,7 +4004,7 @@ bool TglAccel::startGraphicsEngine(void *that)
 		auto getGpu = reinterpret_cast<GpuAddress>(
 			callback->vfMappedBufferGetGPUVirtualAddress);
 		auto mappedHws = [&](OSObject *backing) {
-			if (!backing || !getMember<void *>(backing, 0x30))
+			if (!backing || !getMember<void *>(backing, NG_OFF(IGMappedBuffer, 0x30)))
 				return false;
 			return NGGgtt::mappedBacking(
 				reinterpret_cast<uintptr_t>(getCpu(backing)),
@@ -3556,8 +4012,10 @@ bool TglAccel::startGraphicsEngine(void *that)
 				PAGE_SIZE, getGpu(backing), gVfGGTTBase, gVfGGTTSize,
 				kGucGgttTop);
 		};
-		for (size_t index = 0; index < 6; index++) {
-			auto *backing = getMember<OSObject *>(that, 0x1408 + index * 8);
+		const size_t hwsBase = ngKext == NGKext::TGL ? 0x1408 : 0x1410;
+		const size_t hwsSlots = ngKext == NGKext::TGL ? 6 : 5;
+		for (size_t index = 0; index < hwsSlots; index++) {
+			auto *backing = getMember<OSObject *>(that, hwsBase + index * 8);
 			if ((engineMask & (1ULL << index)) == 0) {
 				if (backing) {
 					SYSLOG("ngreen", "V318: inactive native HWS slot=%lu is populated",
@@ -3574,7 +4032,8 @@ bool TglAccel::startGraphicsEngine(void *that)
 				return false;
 			}
 		}
-		if (!mappedHws(getMember<OSObject *>(that, 0x1438))) {
+		if (ngKext == NGKext::TGL &&
+		    !mappedHws(getMember<OSObject *>(that, NG_OFF(IntelAccelerator, 0x1438)))) {
 			vfMarkProtocolFault("VF global HWS mapping incomplete before bus mastering");
 			return false;
 		}
@@ -3621,7 +4080,7 @@ bool TglAccel::startGraphicsEngine(void *that)
 				callback->oVfCreateFilterInterruptEventSource)(interruptBridge);
 		OSSynchronizeIO();
 		if (!sourceCreated ||
-		    getMember<void *>(interruptBridge, 0x20) == nullptr ||
+		    getMember<void *>(interruptBridge, NG_OFF(IGInterruptBridge, 0x20)) == nullptr ||
 		    (provider->configRead16(kIOPCIConfigCommand) &
 		     kIOPCICommandBusMaster) == 0) {
 			NGreen::callback->closeVfBusMasterAdmission();
@@ -3646,7 +4105,7 @@ bool TglAccel::startGraphicsEngine(void *that)
 	// programming while MTL/ARL route the bridge to their memory-IRQ page.
 	reinterpret_cast<LifecycleMethod>(callback->vfInterruptBridgeEnable)(
 		interruptBridge);
-	if (getMember<uint8_t>(interruptBridge, 0x8A8) == 0) {
+	if (getMember<uint8_t>(interruptBridge, NG_OFF(IGInterruptBridge, 0x8A8)) == 0) {
 		vfMarkProtocolFault("VF interrupt bridge did not enter enabled state");
 		return false;
 	}
@@ -3691,7 +4150,7 @@ bool TglAccel::startGraphicsEngine(void *that)
 	// lifecycle, not engine programming, and omitting them leaves later stamp and
 	// teardown paths operating on events that were never admitted by the event
 	// machine.
-	auto *eventMachine = getMember<void *>(that, 0x380);
+	auto *eventMachine = getMember<void *>(that, NG_OFF(IntelAccelerator, 0x380));
 	if (!eventMachine) {
 		vfMarkProtocolFault("missing VF event machine during engine start");
 		return false;
@@ -3699,24 +4158,26 @@ bool TglAccel::startGraphicsEngine(void *that)
 	using InitEventMethod = void (*)(void *, void *);
 	auto initEvent = reinterpret_cast<InitEventMethod>(
 		callback->ioAccelEventMachineInitEvent);
-	initEvent(eventMachine, reinterpret_cast<uint8_t *>(that) + 0x11A8);
-	initEvent(eventMachine, reinterpret_cast<uint8_t *>(that) + 0x11E8);
+	initEvent(eventMachine, reinterpret_cast<uint8_t *>(that) + NG_OFF(IntelAccelerator, 0x11A8));
+	initEvent(eventMachine, reinterpret_cast<uint8_t *>(that) + NG_OFF(IntelAccelerator, 0x11E8));
 	SYSLOG("ngreen", "V245: enabled VF bridge/IOAccelerator and initialized completion events");
 
 	// Native order: IGGarbageCollector::enable() follows the KMD context setup
 	// in the same routine. Without it every released IGHardwareContext stays
 	// queued, pinning its task, buffers and GuC registration forever.
-	auto *collector = getMember<void *>(that, 0x1258);
+	auto *collector = getMember<void *>(that, NG_OFF(IntelAccelerator, 0x1258));
 	if (collector && callback->vfGarbageCollectorEnable && !callback->vfGarbageCollectorEnabled) {
 		reinterpret_cast<LifecycleMethod>(callback->vfGarbageCollectorEnable)(collector);
 		callback->vfGarbageCollectorEnabled = true;
 		SYSLOG("ngreen", "V398: enabled VF garbage collector");
 	}
+	gVfEngineStarted = true;
 	return true;
 }
 
 bool TglAccel::stopGraphicsEngine(void *that)
 {
+	gVfEngineStarted = false;
 	if (!that || !callback || !callback->vfInterruptBridgeDisable ||
 	    !callback->ioGraphicsDisableAccelerator) {
 		vfMarkProtocolFault("VF engine stop without accelerator lifecycle API");
@@ -3726,7 +4187,7 @@ bool TglAccel::stopGraphicsEngine(void *that)
 	// pinned constructor stores a base IOTimerEventSource at +0x1460.
 	// This invalidates scheduled work; it does not drain callbacks or prove
 	// DMA quiescence. Do not copy native +0x1458=1 (a reported idle state).
-	auto *dpsmTimer = getMember<IOTimerEventSource *>(that, 0x1460);
+	auto *dpsmTimer = getMember<IOTimerEventSource *>(that, NG_OFF(IntelAccelerator, 0x1460));
 	if (dpsmTimer)
 		dpsmTimer->cancelTimeout();
 	if (gVfDeviceStopping && gVfGGTTReady) {
@@ -3735,13 +4196,13 @@ bool TglAccel::stopGraphicsEngine(void *that)
 		SYSLOG("ngreen", "V242: VF final engine stop completed through GuC context retirement");
 	}
 
-	auto *interruptBridge = getMember<void *>(that, 0x1248);
+	auto *interruptBridge = getMember<void *>(that, NG_OFF(IntelAccelerator, 0x1248));
 	if (!interruptBridge) {
 		vfMarkProtocolFault("missing VF interrupt bridge during engine stop");
 		return false;
 	}
 	using LifecycleMethod = void (*)(void *);
-	auto *collector = getMember<void *>(that, 0x1258);
+	auto *collector = getMember<void *>(that, NG_OFF(IntelAccelerator, 0x1258));
 	if (collector && callback->vfGarbageCollectorDisable && callback->vfGarbageCollectorEnabled) {
 		reinterpret_cast<LifecycleMethod>(callback->vfGarbageCollectorDisable)(collector);
 		callback->vfGarbageCollectorEnabled = false;
@@ -3817,8 +4278,8 @@ bool TglAccel::submitBlit(void *that, void *param_1, void *param_2, void *param_
 	// but do not write private task slots or substitute unrelated objects.
 	void *blit2D = getBlit2DContext(param_3, true);
 	void *blit3D = getBlit3DContext(param_3, true);
-	if (!blit2D || !blit3D || !getMember<void *>(blit2D, 0xb8) ||
-	    !getMember<void *>(blit3D, 0xb8)) {
+	if (!blit2D || !blit3D || !getMember<void *>(blit2D, NG_OFF(IGHardwareContext, 0xb8)) ||
+	    !getMember<void *>(blit3D, NG_OFF(IGHardwareContext, 0xb8))) {
 		SYSLOG("ngreen", "V300: rejected blit with incomplete native contexts task=%p 2D=%p 3D=%p",
 		       param_3, blit2D, blit3D);
 		return vfRequireSuccessfulNativeSubmission(false,
@@ -3890,16 +4351,16 @@ void TglAccel::barrierSubmission(void *queue, void *accelerator, void *cmdDesc,
 		// pointers and may dereference color as well. Prime every native context;
 		// if any allocation is missing, the void caller cannot recover or observe
 		// an error, so continuing would fabricate successful barrier progress.
-		void *task = getMember<void *>(cmdDesc, 0x8);
+		void *task = getMember<void *>(cmdDesc, NG_OFF(IGAccelCommandDescriptor, 0x8));
 		void *blit2D = task ? getBlit2DContext(task, true) : nullptr;
 		void *blit3D = task ? getBlit3DContext(task, true) : nullptr;
 		void *depth = task ? getDepthResolveContext(task, true) : nullptr;
 		void *color = task ? getColorResolveContext(task, true) : nullptr;
 		const bool incomplete = !blit2D || !blit3D || !depth || !color ||
-		    !getMember<void *>(blit2D, 0xb8) ||
-		    !getMember<void *>(blit3D, 0xb8) ||
-		    !getMember<void *>(depth, 0xb8) ||
-		    !getMember<void *>(color, 0xb8);
+		    !getMember<void *>(blit2D, NG_OFF(IGHardwareContext, 0xb8)) ||
+		    !getMember<void *>(blit3D, NG_OFF(IGHardwareContext, 0xb8)) ||
+		    !getMember<void *>(depth, NG_OFF(IGHardwareContext, 0xb8)) ||
+		    !getMember<void *>(color, NG_OFF(IGHardwareContext, 0xb8));
 		if (incomplete) {
 			SYSLOG("ngreen", "V243: rejected VF barrier with incomplete contexts task=%p 2D=%p 3D=%p depth=%p color=%p",
 			       task, blit2D, blit3D, depth, color);
@@ -3953,8 +4414,8 @@ bool TglAccel::loadGuCBinary(void *that) {
 	// contextCount at zero, so the first createUkContext returned the 0x400
 	// invalid-context sentinel and tore the GuC object down.
 	if (!that || !callback->orgInitSchedControl || !vfCanUseSleepingLock() ||
-	    !getMember<void *>(that, 0x38) || !getMember<IOLock *>(that, 0x40) ||
-	    !getMember<IOLock *>(that, 0xA08)) {
+	    !getMember<void *>(that, NG_OFF(IGHardwareGuC, 0x38)) || !getMember<IOLock *>(that, NG_OFF(IGHardwareGuC, 0x40)) ||
+	    !getMember<IOLock *>(that, NG_OFF(IGHardwareGuC, 0xA08))) {
 		vfAbortSchedulerBootstrap("missing VF scheduler initializer, owner or locks");
 		return false;
 	}
@@ -3964,10 +4425,10 @@ bool TglAccel::loadGuCBinary(void *that) {
 	// Native initSchedControl checks setupContextPool but discards failures from
 	// setupLogBuffers and setupAdditionalDataStructs before returning true. Do
 	// not admit partially constructed scheduler storage.
-	const bool storageReady = initialized && getMember<void *>(that, 0x50) &&
-		getMember<void *>(that, 0x68) && getMember<void *>(that, 0x60) &&
-		getMember<void *>(that, 0x70) && getMember<void *>(that, 0x78) &&
-		getMember<void *>(that, 0x9E8);
+	const bool storageReady = initialized && getMember<void *>(that, NG_OFF(IGHardwareGuC, 0x50)) &&
+		getMember<void *>(that, NG_OFF(IGHardwareGuC, 0x68)) && getMember<void *>(that, NG_OFF(IGHardwareGuC, 0x60)) &&
+		getMember<void *>(that, NG_OFF(IGHardwareGuC, 0x70)) && getMember<void *>(that, NG_OFF(IGHardwareGuC, 0x78)) &&
+		getMember<void *>(that, NG_OFF(IGHardwareGuC, 0x9E8));
 	if (!storageReady) {
 		vfAbortSchedulerBootstrap("incomplete native VF scheduler storage allocation");
 		return false;

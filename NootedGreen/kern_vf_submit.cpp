@@ -1,6 +1,7 @@
 //  Copyright © 2026 Stezza @ inc. Licensed under the Thou Shalt Not Profit License version 1.0. See LICENSE for
 //  details.
 #include "kern_vf_internal.hpp"
+#include "kern_layout.hpp"
 
 // A failed, unpublished object has no process pointer. Use this otherwise
 // invalid pointer value only to hand its proven cleanup state to virtual free;
@@ -10,16 +11,16 @@ bool TglAccel::vfWorkQueueInit(void *that, void *accelerator, uint32_t id, void 
 	// fresh object exclusively until init returns; successful queues unchanged.
 	if (!that)
 		return false;
-	PANIC_COND(getMember<void *>(that, 0x10) || getMember<void *>(that, 0x20) ||
-		getMember<void *>(that, 0x30) || getMember<void *>(that, 0x38), "ngreen",
+	PANIC_COND(getMember<void *>(that, NG_OFF(IGHardwareGuCWorkQueue, 0x10)) || getMember<void *>(that, NG_OFF(IGHardwareGuCWorkQueue, 0x20)) ||
+		getMember<void *>(that, NG_OFF(IGHardwareGuCWorkQueue, 0x30)) || getMember<void *>(that, NG_OFF(IGHardwareGuCWorkQueue, 0x38)), "ngreen",
 		"Refusing reinitialization of a nonempty VF workqueue");
 	if (!accelerator || !process || id >= NGContextPool::invalidId ||
 	    !vfCanUseSleepingLock() ||
-	    (accelerator && (getMember<uint8_t>(accelerator, 0x1190) &
+	    (accelerator && (getMember<uint8_t>(accelerator, NG_OFF(IntelAccelerator, 0x1190)) &
 	                     kVfLegacyPageOwnershipFlag))) {
 		vfAbortSchedulerBootstrap(
 			"invalid owner, process, context ID or execution state for VF workqueue");
-		getMember<void *>(that, 0x38) = NGWorkQueue::failedInitMarker();
+		getMember<void *>(that, NG_OFF(IGHardwareGuCWorkQueue, 0x38)) = NGWorkQueue::failedInitMarker();
 		return false;
 	}
 	const bool result = FunctionCast(vfWorkQueueInit, callback->oVfWorkQueueInit)(
@@ -32,12 +33,12 @@ bool TglAccel::vfWorkQueueInit(void *that, void *accelerator, uint32_t id, void 
 		void freeLock(void *lock) { IOLockFree(static_cast<IOLock *>(lock)); }
 		void release(void *object) { static_cast<OSObject *>(object)->release(); }
 	} operations;
-	PANIC_COND(!NGWorkQueue::unwindFailedInit(getMember<void *>(that, 0x10),
-		getMember<void *>(that, 0x20), getMember<void *>(that, 0x30), operations),
+	PANIC_COND(!NGWorkQueue::unwindFailedInit(getMember<void *>(that, NG_OFF(IGHardwareGuCWorkQueue, 0x10)),
+		getMember<void *>(that, NG_OFF(IGHardwareGuCWorkQueue, 0x20)), getMember<void *>(that, NG_OFF(IGHardwareGuCWorkQueue, 0x30)), operations),
 		"ngreen", "Unexpected failed VF workqueue state; cannot safely unwind");
-	PANIC_COND(!NGWorkQueue::markFailedInit(getMember<void *>(that, 0x10),
-		getMember<void *>(that, 0x20), getMember<void *>(that, 0x30),
-		getMember<void *>(that, 0x38)), "ngreen",
+	PANIC_COND(!NGWorkQueue::markFailedInit(getMember<void *>(that, NG_OFF(IGHardwareGuCWorkQueue, 0x10)),
+		getMember<void *>(that, NG_OFF(IGHardwareGuCWorkQueue, 0x20)), getMember<void *>(that, NG_OFF(IGHardwareGuCWorkQueue, 0x30)),
+		getMember<void *>(that, NG_OFF(IGHardwareGuCWorkQueue, 0x38))), "ngreen",
 		"Failed VF workqueue unexpectedly retains resources or process");
 	// Native withOptions releases this object next. Only the marked, fully
 	// unwound object is eligible for the base-free route below.
@@ -46,10 +47,10 @@ bool TglAccel::vfWorkQueueInit(void *that, void *accelerator, uint32_t id, void 
 
 void TglAccel::vfWorkQueueFree(void *that) {
 	PANIC_COND(!that, "ngreen", "Null VF workqueue in free");
-	if (getMember<void *>(that, 0x38) == NGWorkQueue::failedInitMarker()) {
+	if (getMember<void *>(that, NG_OFF(IGHardwareGuCWorkQueue, 0x38)) == NGWorkQueue::failedInitMarker()) {
 		PANIC_COND(!callback->vfOSObjectFree || !NGWorkQueue::consumeFailedInit(
-			getMember<void *>(that, 0x10), getMember<void *>(that, 0x20),
-			getMember<void *>(that, 0x30), getMember<void *>(that, 0x38)),
+			getMember<void *>(that, NG_OFF(IGHardwareGuCWorkQueue, 0x10)), getMember<void *>(that, NG_OFF(IGHardwareGuCWorkQueue, 0x20)),
+			getMember<void *>(that, NG_OFF(IGHardwareGuCWorkQueue, 0x30)), getMember<void *>(that, NG_OFF(IGHardwareGuCWorkQueue, 0x38))),
 			"ngreen", "Cannot destroy incompletely unwound VF workqueue");
 		using BaseFree = void (*)(void *);
 		reinterpret_cast<BaseFree>(callback->vfOSObjectFree)(that);
@@ -58,16 +59,16 @@ void TglAccel::vfWorkQueueFree(void *that) {
 	// Direct-LRCA VF submission never publishes this legacy work queue to GuC.
 	// Native free releases its mapped buffer and lock but omits the accelerator
 	// retain and OSObject base destruction; complete those proven obligations.
-	auto *accelerator = getMember<void *>(that, 0x10);
-	PANIC_COND(!accelerator || !getMember<void *>(that, 0x20) ||
-		!getMember<void *>(that, 0x30) || !getMember<void *>(that, 0x38) ||
+	auto *accelerator = getMember<void *>(that, NG_OFF(IGHardwareGuCWorkQueue, 0x10));
+	PANIC_COND(!accelerator || !getMember<void *>(that, NG_OFF(IGHardwareGuCWorkQueue, 0x20)) ||
+		!getMember<void *>(that, NG_OFF(IGHardwareGuCWorkQueue, 0x30)) || !getMember<void *>(that, NG_OFF(IGHardwareGuCWorkQueue, 0x38)) ||
 		!callback->vfOSObjectFree, "ngreen",
 		"Refusing incomplete published VF workqueue teardown");
 	FunctionCast(vfWorkQueueFree, callback->oVfWorkQueueFree)(that);
 	void *ownedAccelerator = nullptr;
 	PANIC_COND(!NGWorkQueue::consumePublishedAfterNativeFree(
-		getMember<void *>(that, 0x10), getMember<void *>(that, 0x20),
-		getMember<void *>(that, 0x30), getMember<void *>(that, 0x38),
+		getMember<void *>(that, NG_OFF(IGHardwareGuCWorkQueue, 0x10)), getMember<void *>(that, NG_OFF(IGHardwareGuCWorkQueue, 0x20)),
+		getMember<void *>(that, NG_OFF(IGHardwareGuCWorkQueue, 0x30)), getMember<void *>(that, NG_OFF(IGHardwareGuCWorkQueue, 0x38)),
 		ownedAccelerator), "ngreen",
 		"Native VF workqueue teardown retained resources or lost ownership");
 	static_cast<OSObject *>(ownedAccelerator)->release();
@@ -85,6 +86,8 @@ void TglAccel::vfWorkQueueFree(void *that) {
 // subslice hash table (all context-saved state), then returns to the ring.
 static const uint32_t kRcsRingHead[6] {0x7A000004, 0x00144000, 0x40000000, 0, 0, 0};
 static OSObject *gVfRcsPrologue;
+static uint64_t gVfRcsPrologueGpuPending;
+static volatile uint32_t *gVfRcsPrologueCpu;
 static uint64_t gVfRcsPrologueGpu;
 
 static void vfBuildRcsPrologue(uint32_t *b) {
@@ -96,7 +99,18 @@ static void vfBuildRcsPrologue(uint32_t *b) {
 	// compute); its first batch then hung with only CS and SDE busy. Flush
 	// (RT, depth, DC, CS stall) and select 3D as Apple's batches do.
 	const uint32_t select[] {0x7A000004, 0x00101021, 0, 0, 0, 0, 0x69041310};
+	const bool iclNoSelect = ngKext == NGKext::ICL && checkKernelArgument("-ngiclnosel");
 	for (auto v : select) b[n++] = v;
+	if (iclNoSelect)
+		b[n - 1] = 0; // MI_NOOP instead of PIPELINE_SELECT
+	// ICL UMD: every command buffer copies its kernels and dynamic state into
+	// reused heaps at the same addresses; Gen11 batches never invalidate the
+	// instruction/state caches, so stale kernels ran. Invalidate them (and the
+	// read-only caches) at each submission.
+	if (ngKext == NGKext::ICL) {
+		const uint32_t inv[] {0x7A000004, 0x00100C1C, 0, 0, 0, 0};
+		for (auto v : inv) b[n++] = v;
+	}
 	// TGL object-level 3D preemption corrupts the pipeline (PRM Vol14 UP3
 	// p53, WEX r135/r144). The host enables per-context control (0x20E0
 	// bit 14) and VF contexts start with CS_CHICKEN1 bit 0 set; GuC
@@ -146,9 +160,22 @@ static void vfBuildRcsPrologue(uint32_t *b) {
 	// first run inherits another L3 partition (host 0xb0000040, default
 	// 0xd0000020) hung its first draw (NotificationCenter, "bad boots").
 	const uint32_t l3[] {0x11000005, 0xB134, 0x88000020, 0xB138, 0x40000040, 0x2084, 0x0F5E0346};
-	for (auto v : l3) b[n++] = v;
+	if (ngKext != NGKext::ICL || !checkKernelArgument("-ngiclnol3"))
+		for (auto v : l3) b[n++] = v;
+	// ICL UMD batches carry Gen11 depth/stencil/HiZ/TE commands, which the
+	// batch patcher turns into MI_NOOPs when they are null; set the Gen12 null
+	// forms here: null depth (D32_FLOAT), null stencil (8 dwords), null HiZ,
+	// TE disabled (5 dwords).
+	if (ngKext == NGKext::ICL && !iclNoSelect) {
+		const uint32_t nulls[] {0x78050006, (7U << 29) | (1U << 24), 0, 0, 0, 0, 0, 0,
+		                        0x78060006, 7U << 29, 0, 0, 0, 0, 0, 0,
+		                        0x78070003, 0, 0, 0, 0,
+		                        0x781C0003, 0, 0, 0, 0};
+		for (auto v : nulls) b[n++] = v;
+	}
 	// 3DSTATE_SUBSLICE_HASH_TABLE, slice 0 on TABLE_0, two- and three-way
 	// tables from intel_compute_pixel_hash_table_3way(8, 16, 2, 2, 0).
+	if (!iclNoSelect) {
 	b[n++] = 0x791F000C;
 	b[n++] = 2;
 	uint32_t *twoWay = b + n, *threeWay = b + n + 4;
@@ -169,7 +196,85 @@ static void vfBuildRcsPrologue(uint32_t *b) {
 	b[n++] = 0;
 	b[n++] = 0;
 	b[n++] = 0;
+	}
+	// Debug readback of workaround registers into the prologue page.
+	if (ngKext == NGKext::ICL) {
+		const uint32_t regs[] {0xE4F4, 0xE48C, 0x20D8, 0x7304, 0x2580, 0x7008, 0xB134, 0xE18C};
+		for (uint32_t i = 0; i < 8; i++) {
+			b[n++] = 0x12400002;
+			b[n++] = regs[i];
+			b[n++] = static_cast<uint32_t>(gVfRcsPrologueGpuPending + 0xF00 + i * 4);
+			b[n++] = static_cast<uint32_t>((gVfRcsPrologueGpuPending + 0xF00 + i * 4) >> 32);
+		}
+	}
+	// ICL rings: the prologue replaces the submission's LRI CTX_CONTROL
+	// (re-enable synchronous context switch inhibit off); redo it here.
+	if (ngKext == NGKext::ICL) {
+		b[n++] = 0x11000001;
+		b[n++] = 0x2244;
+		b[n++] = 0x00080000;
+	}
 	b[n++] = 0x05000000; // MI_BATCH_BUFFER_END
+}
+
+// ICL rings start with timestamp SRMs (not kRcsRingHead) after the first
+// submission; every RCS submission has an LRI CTX_CONTROL = 0x00080000 before
+// its batch, which becomes the BB_START to the prologue (same 3 dwords).
+volatile uint32_t gVfCatContext = ~0U;
+
+// V273 walk of 0x40000000.. in a context's PPGTT (root from its LRCA image).
+static void vfLogPpgttWalk(uint32_t gucId, uint32_t engineClass, uint8_t *image) {
+	{
+		auto *r = image ? reinterpret_cast<volatile uint32_t *>(image + 0x1000) : nullptr;
+		uint64_t root = 0;
+		for (uint32_t i = 0; r && i + 1 < 0x100; i++) {
+			if (r[i] == 0x2270)
+				root |= r[i + 1];
+			else if (r[i] == 0x2274)
+				root |= static_cast<uint64_t>(r[i + 1]) << 32;
+		}
+		SYSLOG("ngreen", "V273: id=%u class=%u PPGTT root %llx", gucId, engineClass, static_cast<unsigned long long>(root));
+		static const uint64_t walkAddresses[] {0x40000000ULL, 0x40004000ULL, 0x40008000ULL};
+		for (const uint64_t va : walkAddresses) {
+		uint64_t table = root & 0x7FFFFFF000ULL;
+		for (uint32_t level = 0; table && level < 4; level++) {
+			const uint32_t index = (va >> (39 - 9 * level)) & 511;
+			auto *desc = IOMemoryDescriptor::withPhysicalAddress(table, PAGE_SIZE, kIODirectionIn);
+			auto *map = desc ? desc->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapReadOnly) : nullptr;
+			uint64_t entry = 0;
+			if (map) {
+				entry = reinterpret_cast<volatile uint64_t *>(map->getVirtualAddress())[index];
+				map->release();
+			}
+			OSSafeReleaseNULL(desc);
+			SYSLOG("ngreen", "V273: id=%u class=%u root=%llx va=%llx L%u[%u] @%llx = %016llx", gucId, engineClass,
+			       static_cast<unsigned long long>(root), static_cast<unsigned long long>(va), level, index,
+			       static_cast<unsigned long long>(table), static_cast<unsigned long long>(entry));
+			table = (entry & 1) && !(level > 0 && (entry & 0x80)) ? (entry & 0x7FFFFFF000ULL) : 0;
+		}
+		}
+	}
+}
+
+static void vfInjectRcsPrologueIcl(volatile uint32_t *ring, uint32_t ringSize, uint32_t from, uint32_t to) {
+	const uint32_t words = ringSize / 4;
+	if (!gVfRcsPrologueGpu || !ring || !words || (words & (words - 1)))
+		return;
+	for (uint32_t i = from / 4 % words, end = to / 4 % words, guard = 0; i != end && guard < 1024; i = (i + 1) & (words - 1), guard++) {
+		auto w = [&](uint32_t k) -> volatile uint32_t & { return ring[(i + k) & (words - 1)]; };
+		if (w(0) != 0x11000001 || w(1) != 0x2244 || w(2) != 0x00080000)
+			continue;
+		w(1) = static_cast<uint32_t>(gVfRcsPrologueGpu);
+		w(2) = static_cast<uint32_t>(gVfRcsPrologueGpu >> 32);
+		w(0) = 0x18800001; // MI_BATCH_BUFFER_START, GGTT
+		for (uint32_t k = 0; k < 3; k++)
+			__asm__ volatile("clflush (%0)" :: "r"(&w(k)) : "memory");
+		__asm__ volatile("mfence" ::: "memory");
+		return;
+	}
+	static uint32_t logs = 0;
+	if (logs++ < 8)
+		SYSLOG("ngreen", "V269: ICL RCS submission %x-%x has no CTX_CONTROL LRI; no prologue", from, to);
 }
 
 // Pixel hashing and the LRI workarounds are not kept across a VF context
@@ -230,13 +335,13 @@ uint32_t TglAccel::vfCreateUkContext(void *that, uint64_t owner, int priority) {
 	using GetGpuAddress = uint64_t (*)(void *);
 	using GetMemory = void *(*)(void *);
 	using GetPhysicalSegment = uint64_t (*)(void *, uint64_t, uint64_t *);
-	auto *accelerator = getMember<void *>(that, 0x38);
-	auto *task = accelerator ? getMember<void *>(accelerator, 0x150) : nullptr;
+	auto *accelerator = getMember<void *>(that, NG_OFF(IGHardwareGuC, 0x38));
+	auto *task = accelerator ? getMember<void *>(accelerator, NG_OFF(IntelAccelerator, 0x150)) : nullptr;
 	if (!accelerator || !task) {
 		vfAbortSchedulerBootstrap("VF proxy context has no accelerator task owner");
 		return NGContextPool::invalidId;
 	}
-	if (getMember<uint8_t>(accelerator, 0x1190) &
+	if (getMember<uint8_t>(accelerator, NG_OFF(IntelAccelerator, 0x1190)) &
 	    kVfLegacyPageOwnershipFlag) {
 		vfAbortSchedulerBootstrap("legacy page ownership requested for VF proxy context");
 		return NGContextPool::invalidId;
@@ -298,6 +403,8 @@ uint32_t TglAccel::vfCreateUkContext(void *that, uint64_t owner, int priority) {
 		        getMember<uint64_t>(prologue, kVfMappedBufferLengthOffset), PAGE_SIZE, gpu,
 		        gVfGGTTBase, gVfGGTTSize, kGucGgttTop)) {
 			bzero(cpu, PAGE_SIZE);
+			gVfRcsPrologueGpuPending = gpu;
+			gVfRcsPrologueCpu = cpu;
 			vfBuildRcsPrologue(cpu);
 			for (size_t i = 0; i < PAGE_SIZE; i += 64)
 				__asm__ volatile("clflush (%0)" :: "r"(reinterpret_cast<uint8_t *>(cpu) + i) : "memory");
@@ -347,14 +454,14 @@ uint32_t TglAccel::vfCreateUkContext(void *that, uint64_t owner, int priority) {
 	}
 	if (traceBootstrap)
 		SYSLOG("ngreen", "V248: allocated first VF proxy work queue");
-	auto *queueBacking = getMember<void *>(queue, 0x30);
+	auto *queueBacking = getMember<void *>(queue, NG_OFF(IGHardwareGuCWorkQueue, 0x30));
 	const uint64_t queueCpu = queueBacking ?
 		reinterpret_cast<uint64_t>(getVirtual(queueBacking)) : 0;
 	const uint64_t queueGpu = queueBacking ? getGpu(queueBacking) : 0;
 	const uint64_t queueBytes = queueBacking ?
 		getMember<uint64_t>(queueBacking, kVfMappedBufferLengthOffset) : 0;
-	if (gVfProtocolFault || getMember<void *>(queue, 0x10) != accelerator ||
-	    getMember<void *>(queue, 0x38) != process ||
+	if (gVfProtocolFault || getMember<void *>(queue, NG_OFF(IGHardwareGuCWorkQueue, 0x10)) != accelerator ||
+	    getMember<void *>(queue, NG_OFF(IGHardwareGuCWorkQueue, 0x38)) != process ||
 	    getMember<uint64_t>(process, 0x20) != UINT64_C(0x100002000) ||
 	    !NGGgtt::mappedBacking(queueCpu, queueBytes, 0x2000, queueGpu,
 	                          gVfGGTTBase, gVfGGTTSize, kGucGgttTop)) {
@@ -363,10 +470,10 @@ uint32_t TglAccel::vfCreateUkContext(void *that, uint64_t owner, int priority) {
 		return NGContextPool::invalidId;
 	}
 
-	auto *poolBacking = getMember<void *>(that, 0x68);
+	auto *poolBacking = getMember<void *>(that, NG_OFF(IGHardwareGuC, 0x68));
 	auto *pool = getVirtual(poolBacking);
 	auto *record = pool + static_cast<size_t>(id) * NGContextPool::stride;
-	auto *metadata = getMember<uint8_t *>(that, 0x50) +
+	auto *metadata = getMember<uint8_t *>(that, NG_OFF(IGHardwareGuC, 0x50)) +
 		static_cast<size_t>(id) * 0x20;
 	PANIC_COND(!(record[NGContextPool::flagsOffset] & 1U), "ngreen",
 		"New VF proxy context lost its allocation reservation");
@@ -401,8 +508,8 @@ uint32_t TglAccel::vfAllocContextId(void *that, uint64_t owner, bool clear) {
 		return NGContextPool::invalidId;
 	// Both native callers (allocContext and attachContextDesc) already own
 	// GuC+0x40. Do not recursively acquire this non-recursive pool lock.
-	auto *backing = getMember<void *>(that, 0x68);
-	if (!backing || !getMember<void *>(that, 0x50)) {
+	auto *backing = getMember<void *>(that, NG_OFF(IGHardwareGuC, 0x68));
+	if (!backing || !getMember<void *>(that, NG_OFF(IGHardwareGuC, 0x50))) {
 		vfMarkProtocolFault("missing legacy proxy context pool");
 		return NGContextPool::invalidId;
 	}
@@ -412,8 +519,8 @@ uint32_t TglAccel::vfAllocContextId(void *that, uint64_t owner, bool clear) {
 	uint32_t id = NGContextPool::invalidId;
 	const auto result = NGContextPool::allocate(pool,
 		getMember<uint64_t>(backing, kVfMappedBufferLengthOffset),
-		getMember<uint32_t>(that, 0x80), getMember<uint32_t>(that, 0x84),
-		getMember<uint32_t>(that, 0x88), clear, id);
+		getMember<uint32_t>(that, NG_OFF(IGHardwareGuC, 0x80)), getMember<uint32_t>(that, NG_OFF(IGHardwareGuC, 0x84)),
+		getMember<uint32_t>(that, NG_OFF(IGHardwareGuC, 0x88)), clear, id);
 	if (result == NGContextPool::Result::Invalid)
 		vfMarkProtocolFault("invalid legacy proxy context pool bounds or occupancy");
 	return id;
@@ -425,14 +532,14 @@ void TglAccel::vfReleaseContextId(void *that, uint32_t id) {
 	PANIC_COND(!that || gVfIdentity != VfIdentity::Virtual ||
 		!callback->vfSharedMappedBufferGetVirtualAddress, "ngreen",
 		"Cannot validate VF proxy context retirement");
-	auto *backing = getMember<void *>(that, 0x68);
-	auto *metadata = getMember<uint8_t *>(that, 0x50);
+	auto *backing = getMember<void *>(that, NG_OFF(IGHardwareGuC, 0x68));
+	auto *metadata = getMember<uint8_t *>(that, NG_OFF(IGHardwareGuC, 0x50));
 	PANIC_COND(!backing || !metadata, "ngreen", "Missing VF proxy context pool");
 	using Getter = uint8_t *(*)(void *);
 	auto *pool = reinterpret_cast<Getter>(callback->vfSharedMappedBufferGetVirtualAddress)(backing);
 	PANIC_COND(!NGContextPool::release(pool,
 		getMember<uint64_t>(backing, kVfMappedBufferLengthOffset),
-		getMember<uint32_t>(that, 0x80), getMember<uint32_t>(that, 0x84), id),
+		getMember<uint32_t>(that, NG_OFF(IGHardwareGuC, 0x80)), getMember<uint32_t>(that, NG_OFF(IGHardwareGuC, 0x84)), id),
 		"ngreen", "Invalid or duplicate VF proxy context retirement");
 	// setupContextPool allocates exactly count * 0x20 metadata bytes. Match
 	// native retirement of the two owned-pointer slots; no object release here.
@@ -673,7 +780,7 @@ bool TglAccel::vfSchedulerPush(void *that, void *hardwareContext,
 	const int32_t nativeStampIndex = ringObject ?
 		getMember<int32_t>(ringObject, kVfRingStampIndexOffset) : -1;
 	const uint32_t ringSequence = ringObject ?
-		getMember<uint32_t>(ringObject, 0x44) : 0;
+		getMember<uint32_t>(ringObject, NG_OFF(IGHardwareRingBuffer, 0x44)) : 0;
 	const uint32_t ringSize = ringObject ?
 		getMember<uint32_t>(ringObject, kVfRingSizeOffset) : 0;
 	const uint32_t ringMask = ringObject ?
@@ -793,7 +900,7 @@ void TglAccel::vfTransferOwnership(void *that, const void *backing, int owner) {
 	// its many native callers continue as if ownership had changed. Fail before
 	// any caller can publish or release pages under that false assumption.
 	PANIC_COND(!that || gVfIdentity != VfIdentity::Virtual ||
-		(getMember<uint8_t>(that, 0x1190) & kVfLegacyPageOwnershipFlag), "ngreen",
+		(getMember<uint8_t>(that, NG_OFF(IntelAccelerator, 0x1190)) & kVfLegacyPageOwnershipFlag), "ngreen",
 		"Unsupported legacy page-ownership transfer on a VF");
 }
 
@@ -881,10 +988,10 @@ bool TglAccel::vfMmioHostToGuCAction(void *that, const uint32_t *request,
 	// modern VF ABI owns both channels under one 0x4509 control bit, so disable
 	// once on Apple's first (type 0) request and acknowledge the second locally.
 	if (request[0] == 0x4506U) {
-		auto *ctb = getMember<void *>(that, 0xA10);
+		auto *ctb = getMember<void *>(that, NG_OFF(IGHardwareGuC, 0xA10));
 		const bool ownedCtb = ctb && ctb == gVfCtbObject;
 		const uint32_t registrationToken = ownedCtb ?
-			getMember<uint32_t>(ctb, 0x38) : 0U;
+			getMember<uint32_t>(ctb, NG_OFF(IGHardwareGuCCTBuffer, 0x38)) : 0U;
 		if (!ownedCtb || !NGVfLegacyCtb::deregistration(
 				request, requestLength, registrationToken)) {
 			SYSLOG("ngreen", "V224: rejected malformed legacy CTB deregistration len=%u",
@@ -987,9 +1094,9 @@ bool TglAccel::vfReadDoorbellSQIDIConfig(void *that) {
 		return false;
 	}
 
-	getMember<uint16_t>(that, 0x9E0) = kGen12DoorbellsPerSQIDI;
-	getMember<uint8_t>(that, 0x9E2) = kGen12SQIDICount;
-	getMember<uint8_t>(that, 0x9E3) = kGen12SQIDICount;
+	getMember<uint16_t>(that, NG_OFF(IGHardwareGuC, 0x9E0)) = kGen12DoorbellsPerSQIDI;
+	getMember<uint8_t>(that, NG_OFF(IGHardwareGuC, 0x9E2)) = kGen12SQIDICount;
+	getMember<uint8_t>(that, NG_OFF(IGHardwareGuC, 0x9E3)) = kGen12SQIDICount;
 
 	static bool logged = false;
 	if (!logged) {
@@ -1030,9 +1137,9 @@ void TglAccel::vfInitDoorbells(void *that) {
 	// upper bound deliberately stops before the topology fields at +0x9e0.
 	bzero(reinterpret_cast<uint8_t *>(that) + kGucDoorbellAllocatorOffset,
 	      kGucDoorbellTopologyOffset - kGucDoorbellAllocatorOffset);
-	getMember<uint16_t>(that, 0x9E0) = kGen12DoorbellsPerSQIDI;
-	getMember<uint8_t>(that, 0x9E2) = kGen12SQIDICount;
-	getMember<uint8_t>(that, 0x9E3) = kGen12SQIDICount;
+	getMember<uint16_t>(that, NG_OFF(IGHardwareGuC, 0x9E0)) = kGen12DoorbellsPerSQIDI;
+	getMember<uint8_t>(that, NG_OFF(IGHardwareGuC, 0x9E2)) = kGen12SQIDICount;
+	getMember<uint8_t>(that, NG_OFF(IGHardwareGuC, 0x9E3)) = kGen12SQIDICount;
 
 	SYSLOG("ngreen", "V227: initialized VF doorbell allocator %u SQIDIs x %u = %u",
 	       static_cast<unsigned int>(kGen12SQIDICount),
@@ -1048,9 +1155,9 @@ public:
 	explicit VfContextQueueGuard(void *guc) {
 		if (!vfCanUseSleepingLock())
 			return;
-		auto *ctb = guc ? getMember<void *>(guc, 0xA10) : nullptr;
+		auto *ctb = guc ? getMember<void *>(guc, NG_OFF(IGHardwareGuC, 0xA10)) : nullptr;
 		if (ctb && ctb == gVfCtbObject)
-			lock = getMember<IOLock *>(ctb, 0x18);
+			lock = getMember<IOLock *>(ctb, NG_OFF(IGHardwareGuCCTBuffer, 0x18));
 		if (lock)
 			IOLockLock(lock);
 	}
@@ -1314,37 +1421,9 @@ bool TglAccel::vfAttachContextDesc(void *that, const uint32_t *descriptor) {
 	// 0x40000000 (every RCS ring starts with a PIPE_CONTROL write there).
 	static uint32_t walkDumps = 0;
 	if (walkDumps < 16) {
-		using Getter = uint8_t *(*)(void *);
-		auto *image = reinterpret_cast<Getter>(callback->vfSharedMappedBufferGetVirtualAddress)(contextBacking);
-		auto *r = image ? reinterpret_cast<volatile uint32_t *>(image + 0x1000) : nullptr;
-		uint64_t root = 0;
-		for (uint32_t i = 0; r && i + 1 < 0x100; i++) {
-			if (r[i] == 0x2270)
-				root |= r[i + 1];
-			else if (r[i] == 0x2274)
-				root |= static_cast<uint64_t>(r[i + 1]) << 32;
-		}
-		if (root)
-			walkDumps++;
-		static const uint64_t walkAddresses[] {0x40000000ULL, 0x40004000ULL, 0x40008000ULL};
-		for (const uint64_t va : walkAddresses) {
-		uint64_t table = root & 0x7FFFFFF000ULL;
-		for (uint32_t level = 0; table && level < 4; level++) {
-			const uint32_t index = (va >> (39 - 9 * level)) & 511;
-			auto *desc = IOMemoryDescriptor::withPhysicalAddress(table, PAGE_SIZE, kIODirectionIn);
-			auto *map = desc ? desc->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapReadOnly) : nullptr;
-			uint64_t entry = 0;
-			if (map) {
-				entry = reinterpret_cast<volatile uint64_t *>(map->getVirtualAddress())[index];
-				map->release();
-			}
-			OSSafeReleaseNULL(desc);
-			SYSLOG("ngreen", "V273: id=%u class=%u root=%llx va=%llx L%u[%u] @%llx = %016llx", gucId, engineClass,
-			       static_cast<unsigned long long>(root), static_cast<unsigned long long>(va), level, index,
-			       static_cast<unsigned long long>(table), static_cast<unsigned long long>(entry));
-			table = (entry & 1) && !(level > 0 && (entry & 0x80)) ? (entry & 0x7FFFFFF000ULL) : 0;
-		}
-		}
+		vfLogPpgttWalk(gucId, engineClass, contextBacking ? reinterpret_cast<uint8_t *(*)(void *)>(
+			callback->vfSharedMappedBufferGetVirtualAddress)(contextBacking) : nullptr);
+		walkDumps++;
 	}
 	// V271: register state of the first render contexts, to compare one that
 	// never runs with ones that do.
@@ -1799,7 +1878,11 @@ bool TglAccel::vfSubmitWorkItem(void *that, unsigned int legacyContextId,
 		return false;
 	}
 
-	if (static_cast<uint32_t>(hwCsType) == 0)
+	if (static_cast<uint32_t>(hwCsType) == 0 && ngKext == NGKext::ICL)
+		vfInjectRcsPrologueIcl(static_cast<volatile uint32_t *>(reinterpret_cast<void *>(
+			reinterpret_cast<uint8_t *(*)(void *)>(callback->vfSharedMappedBufferGetVirtualAddress)(ringBacking))),
+			ringSize, previousRingTail, ringTail);
+	else if (static_cast<uint32_t>(hwCsType) == 0)
 		vfInjectRcsPrologue(static_cast<volatile uint32_t *>(reinterpret_cast<void *>(
 			reinterpret_cast<uint8_t *(*)(void *)>(callback->vfSharedMappedBufferGetVirtualAddress)(ringBacking))),
 			ringSize, previousRingTail);
@@ -1816,11 +1899,120 @@ bool TglAccel::vfSubmitWorkItem(void *that, unsigned int legacyContextId,
 		vfWakeVideoBatch(root & 0x7FFFFFF000ULL, reinterpret_cast<volatile uint32_t *>(getter(ringBacking)), ringSize,
 		                 previousRingTail, ringTail);
 	}
+	if (ngKext == NGKext::ICL && gVfContexts[slot].contextBacking && checkKernelArgument("-ngicldry")) {
+		auto getter = reinterpret_cast<uint8_t *(*)(void *)>(callback->vfSharedMappedBufferGetVirtualAddress);
+		auto *image = getter(gVfContexts[slot].contextBacking);
+		auto *regs = image ? reinterpret_cast<volatile uint32_t *>(image + 0x1000) : nullptr;
+		uint64_t root = 0;
+		for (uint32_t i = 0; regs && i + 1 < 0x100; i++) {
+			if ((regs[i] & 0xFFF) == 0x270 && (regs[i] >> 12)) root |= regs[i + 1];
+			else if ((regs[i] & 0xFFF) == 0x274 && (regs[i] >> 12)) root |= static_cast<uint64_t>(regs[i + 1]) << 32;
+		}
+		vfIclDryRun(static_cast<uint32_t>(slot), root & 0x7FFFFFF000ULL,
+		            reinterpret_cast<volatile uint32_t *>(getter(ringBacking)), ringSize, previousRingTail, ringTail,
+		            static_cast<uint32_t>(hwCsType) == 0);
+	}
 	{
 		auto getter = reinterpret_cast<uint8_t *(*)(void *)>(callback->vfSharedMappedBufferGetVirtualAddress);
 		vfRedirectStamps(static_cast<uint32_t>(slot), reinterpret_cast<volatile uint32_t *>(getter(ringBacking)),
 		                 ringSize, previousRingTail, ringTail, getter,
 		                 reinterpret_cast<uint64_t (*)(void *)>(callback->vfMappedBufferGetGPUVirtualAddress));
+		if (ngKext == NGKext::ICL && static_cast<uint32_t>(hwCsType) == 0 && checkKernelArgument("-ngiclprobe")) {
+			// Debug: unmapped addresses in a new render context's first batches.
+			auto *img = gVfContexts[slot].contextBacking ? getter(gVfContexts[slot].contextBacking) : nullptr;
+			auto *regs = img ? reinterpret_cast<volatile uint32_t *>(img + 0x1000) : nullptr;
+			uint64_t root = 0;
+			for (uint32_t i = 0; regs && i + 1 < 0x100; i++) {
+				if (regs[i] == 0x2270) root |= regs[i + 1];
+				else if (regs[i] == 0x2274) root |= static_cast<uint64_t>(regs[i + 1]) << 32;
+			}
+			auto *r = reinterpret_cast<volatile uint32_t *>(getter(ringBacking));
+			const uint32_t words = ringSize / 4, mask = words - 1;
+			for (uint32_t i = previousRingTail / 4 & mask, guard = 0; r && root && words && !(words & mask) && i != (ringTail / 4 & mask) && guard < 1024;
+			     i = (i + 1) & mask, guard++)
+				if (r[i] == 0x18800101)
+					vfIclProbeBatch(slot, root & 0x7FFFFFF000ULL, r[(i + 1) & mask] | (static_cast<uint64_t>(r[(i + 2) & mask] & 0xFFFF) << 32));
+				else if (r[i] == 0x7A000004 && ((r[(i + 1) & mask] >> 14) & 3) && !(r[(i + 1) & mask] & (1U << 24))) {
+					uint32_t v;
+					const uint64_t va = r[(i + 2) & mask] | (static_cast<uint64_t>(r[(i + 3) & mask] & 0xFFFF) << 32);
+					if (!vfPpgttRead(root & 0x7FFFFFF000ULL, va, &v, 1))
+						SYSLOG("ngreen", "ICLPROBE: id=%u ring +%x PIPE_CONTROL target %llx NOT MAPPED", slot, i * 4,
+						       static_cast<unsigned long long>(va));
+				}
+		}
+		if (gVfCatContext != ~0U && gVfCatContext < gVfContextCapacity && checkKernelArgument("-ngiclprobe")) {
+			// Debug: after a CAT, probe the faulting context's whole ring now
+			// (an address unmapped since its submission means early completion).
+			const uint32_t cat = gVfCatContext;
+			gVfCatContext = ~0U;
+			static uint32_t catProbes = 0;
+			auto &ce = gVfContexts[cat];
+			if (catProbes++ < 4 && ce.contextBacking && ce.ringBacking) {
+				auto *img = getter(ce.contextBacking);
+				auto *regs = img ? reinterpret_cast<volatile uint32_t *>(img + 0x1000) : nullptr;
+				uint64_t root = 0;
+				for (uint32_t i = 0; regs && i + 1 < 0x100; i++) {
+					if (regs[i] == 0x2270) root |= regs[i + 1];
+					else if (regs[i] == 0x2274) root |= static_cast<uint64_t>(regs[i + 1]) << 32;
+				}
+				auto *r = reinterpret_cast<volatile uint32_t *>(getter(ce.ringBacking));
+				const uint32_t bytes = static_cast<uint32_t>(getMember<uint64_t>(ce.ringBacking, kVfMappedBufferLengthOffset));
+				SYSLOG("ngreen", "ICLPROBE: CAT id=%u probing ring (%u bytes) head=%x tail=%x", cat, bytes,
+				       img ? *reinterpret_cast<volatile uint32_t *>(img + 0x1014) : 0, img ? *reinterpret_cast<volatile uint32_t *>(img + 0x101C) : 0);
+				for (uint32_t i = 0; r && root && i + 2 < bytes / 4; i++)
+					if (r[i] == 0x18800101)
+						vfIclProbeBatch(cat, root & 0x7FFFFFF000ULL, r[i + 1] | (static_cast<uint64_t>(r[i + 2] & 0xFFFF) << 32));
+				SYSLOG("ngreen", "ICLPROBE: CAT id=%u ring probe done", cat);
+			}
+		}
+		if (gVfCatContext == slot) {
+			static uint32_t catWalks = 0;
+			gVfCatContext = ~0U;
+			if (catWalks++ < 6) {
+				char process[24] {};
+				proc_selfname(process, sizeof(process));
+				SYSLOG("ngreen", "V273: CAT context id=%u (%s) LRCA=%08x tail=%x", slot, process, descriptorLo, ringTail);
+				{
+					auto *accel = getMember<void *>(that, NG_OFF(IGHardwareGuC, 0x38));
+					auto *mmio = accel ? getMember<volatile uint8_t *>(accel, 0x1270) : nullptr;
+					if (mmio)
+						SYSLOG("ngreen", "V273: fault regs cec4=%08x ceb8=%08x cebc=%08x 4094=%08x 40a0=%08x", *reinterpret_cast<volatile uint32_t *>(mmio + 0xCEC4),
+						       *reinterpret_cast<volatile uint32_t *>(mmio + 0xCEB8), *reinterpret_cast<volatile uint32_t *>(mmio + 0xCEBC),
+						       *reinterpret_cast<volatile uint32_t *>(mmio + 0x4094), *reinterpret_cast<volatile uint32_t *>(mmio + 0x40A0));
+				}
+				vfLogPpgttWalk(slot, gVfContexts[slot].engineClass,
+				               gVfContexts[slot].contextBacking ? getter(gVfContexts[slot].contextBacking) : nullptr);
+				// Probe every user batch the ring holds.
+				auto *img = gVfContexts[slot].contextBacking ? getter(gVfContexts[slot].contextBacking) : nullptr;
+				auto *regs = img ? reinterpret_cast<volatile uint32_t *>(img + 0x1000) : nullptr;
+				uint64_t root = 0;
+				for (uint32_t i = 0; regs && i + 1 < 0x100; i++) {
+					if (regs[i] == 0x2270) root |= regs[i + 1];
+					else if (regs[i] == 0x2274) root |= static_cast<uint64_t>(regs[i + 1]) << 32;
+				}
+				auto *r = reinterpret_cast<volatile uint32_t *>(getter(ringBacking));
+				const uint32_t words = ringSize / 4;
+				for (uint32_t i = 0, probes = 0; r && root && i < words && i < ringTail / 4 && probes < 3; i++)
+					if (r[i] == 0x18800101) {
+						vfIclProbeBatch(slot, root & 0x7FFFFFF000ULL, r[i + 1] | (static_cast<uint64_t>(r[i + 2] & 0xFFFF) << 32));
+						probes++;
+					}
+			}
+		}
+		if (ngKext == NGKext::ICL && vfIclDumpWanted()) {
+			// Debug: the final ring commands of a dumped process's submission.
+			auto *r = reinterpret_cast<volatile uint32_t *>(getter(ringBacking));
+			const uint32_t words = ringSize / 4;
+			for (uint32_t i = previousRingTail / 4, n = 0; r && words && !(words & (words - 1)) && i != ringTail / 4 % words && n < 96; n += 8) {
+				uint32_t v[8];
+				for (uint32_t k = 0; k < 8; k++)
+					v[k] = r[(i + k) & (words - 1)];
+				SYSLOG("ngreen", "ICLRING: id=%u +%03x: %08x %08x %08x %08x %08x %08x %08x %08x", slot, i * 4 % ringSize, v[0], v[1], v[2],
+				       v[3], v[4], v[5], v[6], v[7]);
+				for (uint32_t k = 0; k < 8 && i != ringTail / 4 % words; k++)
+					i = (i + 1) & (words - 1);
+			}
+		}
 	}
 
 	vfSlowMark("ring");
@@ -1883,6 +2075,48 @@ bool TglAccel::vfSubmitWorkItem(void *that, unsigned int legacyContextId,
 			IOSimpleLockUnlockEnableInterrupt(gVfContextLock, interruptState);
 		}
 	}
+	if (ngKext == NGKext::ICL && vfIclDumpWanted()) {
+		// Per-page checksums of the context image: does the engine state
+		// (pages 2+) change between submissions (i.e. is it saved)?
+		const uint64_t bytes = getMember<uint64_t>(contextImageBuffer, kVfMappedBufferLengthOffset);
+		uint32_t sums[24] {};
+		for (uint32_t pg = 0; pg < 24 && (pg + 1) * 0x1000ULL <= bytes; pg++) {
+			auto *w = reinterpret_cast<volatile uint32_t *>(contextImage + pg * 0x1000);
+			uint32_t h = 0;
+			for (uint32_t i = 0; i < 0x400; i++)
+				h = h * 31 + w[i];
+			sums[pg] = h;
+		}
+		auto *accel = getMember<void *>(that, NG_OFF(IGHardwareGuC, 0x38));
+		auto *mmio = accel ? getMember<volatile uint8_t *>(accel, 0x1270) : nullptr;
+		if (mmio) {
+			auto *gsm = reinterpret_cast<volatile uint64_t *>(mmio + 0x800000);
+			const uint32_t first = (descriptorLo & ~0xFFFU) >> 12;
+			uint64_t pte[20] {};
+			for (uint32_t i = 0; i < 20; i++)
+				pte[i] = gsm[first + i];
+			uint64_t cpuPhys[8] {};
+			using GetMemoryFn = void *(*)(void *);
+			using GetPhysFn = uint64_t (*)(void *, uint64_t, uint64_t *);
+			auto *memory = callback->oIGMappedBuffergetMemory ?
+				reinterpret_cast<GetMemoryFn>(callback->oIGMappedBuffergetMemory)(contextImageBuffer) : nullptr;
+			for (uint32_t i = 0; memory && callback->vfAccelSysMemoryGetPhysicalSegment && i < 8; i++) {
+				uint64_t len = 0;
+				cpuPhys[i] = reinterpret_cast<GetPhysFn>(callback->vfAccelSysMemoryGetPhysicalSegment)(memory, i * 0x1000ULL, &len) >> 12;
+			}
+			SYSLOG("ngreen", "ICLIMG: cpu ppn %llx %llx %llx %llx %llx %llx %llx %llx", cpuPhys[0], cpuPhys[1], cpuPhys[2], cpuPhys[3],
+			       cpuPhys[4], cpuPhys[5], cpuPhys[6], cpuPhys[7]);
+			SYSLOG("ngreen", "ICLIMG: LRCA %08x ptes %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx", descriptorLo & ~0xFFFU,
+			       pte[0], pte[1], pte[2], pte[3], pte[4], pte[5], pte[6], pte[7], pte[8], pte[12], pte[16], pte[19]);
+		}
+		if (gVfRcsPrologueCpu)
+			SYSLOG("ngreen", "ICLIMG: wa regs E4F4=%08x E48C=%08x 20D8=%08x 7304=%08x 2580=%08x 7008=%08x B134=%08x E18C=%08x",
+			       gVfRcsPrologueCpu[0x3C0], gVfRcsPrologueCpu[0x3C1], gVfRcsPrologueCpu[0x3C2], gVfRcsPrologueCpu[0x3C3],
+			       gVfRcsPrologueCpu[0x3C4], gVfRcsPrologueCpu[0x3C5], gVfRcsPrologueCpu[0x3C6], gVfRcsPrologueCpu[0x3C7]);
+		SYSLOG("ngreen", "ICLIMG: id=%u tail=%x bytes=%llx %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x", gucId,
+		       ringTail, static_cast<unsigned long long>(bytes), sums[0], sums[1], sums[2], sums[3], sums[4], sums[5], sums[6], sums[7],
+		       sums[8], sums[9], sums[10], sums[11], sums[12], sums[13], sums[14], sums[15]);
+	}
 	static uint32_t contextImageLogs = 0;
 	if (submitted && contextImageLogs++ < 16) {
 		const auto *state = reinterpret_cast<volatile uint32_t *>(
@@ -1944,20 +2178,20 @@ bool TglAccel::vfSubmitWorkItem(void *that, unsigned int legacyContextId,
 bool TglAccel::vfCtbInitWithAccelerator(void *that, void *accelerator) {
 	if (!that)
 		return false;
-	PANIC_COND(getMember<void *>(that, 0x10) || getMember<void *>(that, 0x18) ||
-		getMember<void *>(that, 0x20) || getMember<void *>(that, 0x28) ||
-		getMember<void *>(that, 0x30) || getMember<void *>(that, 0x40) ||
-		getMember<void *>(that, 0x90), "ngreen", "Refusing nonempty VF CTB reinitialization");
+	PANIC_COND(getMember<void *>(that, NG_OFF(IGHardwareGuCCTBuffer, 0x10)) || getMember<void *>(that, NG_OFF(IGHardwareGuCCTBuffer, 0x18)) ||
+		getMember<void *>(that, NG_OFF(IGHardwareGuCCTBuffer, 0x20)) || getMember<void *>(that, NG_OFF(IGHardwareGuCCTBuffer, 0x28)) ||
+		getMember<void *>(that, NG_OFF(IGHardwareGuCCTBuffer, 0x30)) || getMember<void *>(that, NG_OFF(IGHardwareGuCCTBuffer, 0x40)) ||
+		getMember<void *>(that, NG_OFF(IGHardwareGuCCTBuffer, 0x90)), "ngreen", "Refusing nonempty VF CTB reinitialization");
 	if (gVfIdentity != VfIdentity::Virtual || !accelerator || !gVfGGTTReady ||
 	    gVfProtocolFault || !vfCanUseSleepingLock()) {
-		getMember<void *>(that, 0x90) = NGWorkQueue::failedInitMarker();
+		getMember<void *>(that, NG_OFF(IGHardwareGuCCTBuffer, 0x90)) = NGWorkQueue::failedInitMarker();
 		return false;
 	}
 
 	if (gVfCtbBacking ||
 	    !OSCompareAndSwapPtr(nullptr, that, &gVfCtbInitOwner)) {
 		vfMarkProtocolFault("CTB reinitialization while old backing is quarantined");
-		getMember<void *>(that, 0x90) = NGWorkQueue::failedInitMarker();
+		getMember<void *>(that, NG_OFF(IGHardwareGuCCTBuffer, 0x90)) = NGWorkQueue::failedInitMarker();
 		return false;
 	}
 
@@ -1978,12 +2212,12 @@ bool TglAccel::vfCtbInitWithAccelerator(void *that, void *accelerator) {
 			void freeLock(void *lock) { IOLockFree(static_cast<IOLock *>(lock)); }
 			void release(void *object) { static_cast<OSObject *>(object)->release(); }
 		} operations;
-		PANIC_COND(!NGWorkQueue::unwindFailedCtbInit(getMember<void *>(that, 0x10),
-			getMember<void *>(that, 0x18), getMember<void *>(that, 0x20),
-			getMember<void *>(that, 0x40), operations) ||
-			!NGWorkQueue::markFailedInit(getMember<void *>(that, 0x10),
-			getMember<void *>(that, 0x18), getMember<void *>(that, 0x20),
-			getMember<void *>(that, 0x90)), "ngreen", "Cannot unwind failed VF CTB init");
+		PANIC_COND(!NGWorkQueue::unwindFailedCtbInit(getMember<void *>(that, NG_OFF(IGHardwareGuCCTBuffer, 0x10)),
+			getMember<void *>(that, NG_OFF(IGHardwareGuCCTBuffer, 0x18)), getMember<void *>(that, NG_OFF(IGHardwareGuCCTBuffer, 0x20)),
+			getMember<void *>(that, NG_OFF(IGHardwareGuCCTBuffer, 0x40)), operations) ||
+			!NGWorkQueue::markFailedInit(getMember<void *>(that, NG_OFF(IGHardwareGuCCTBuffer, 0x10)),
+			getMember<void *>(that, NG_OFF(IGHardwareGuCCTBuffer, 0x18)), getMember<void *>(that, NG_OFF(IGHardwareGuCCTBuffer, 0x20)),
+			getMember<void *>(that, NG_OFF(IGHardwareGuCCTBuffer, 0x90))), "ngreen", "Cannot unwind failed VF CTB init");
 		SYSLOG("ngreen", "V223: enlarged VF CTB initialization failed");
 		return false;
 	}
@@ -2002,12 +2236,12 @@ bool TglAccel::vfCtbInitWithAccelerator(void *that, void *accelerator) {
 
 void TglAccel::vfCtbFree(void *that) {
 	PANIC_COND(!that, "ngreen", "Null VF CTB in free");
-	if (getMember<void *>(that, 0x90) == NGWorkQueue::failedInitMarker()) {
+	if (getMember<void *>(that, NG_OFF(IGHardwareGuCCTBuffer, 0x90)) == NGWorkQueue::failedInitMarker()) {
 		PANIC_COND(that == gVfCtbObject || !callback->vfOSObjectFree ||
-			getMember<void *>(that, 0x28) || getMember<void *>(that, 0x30) ||
-			getMember<void *>(that, 0x40) || !NGWorkQueue::consumeFailedInit(
-			getMember<void *>(that, 0x10), getMember<void *>(that, 0x18),
-			getMember<void *>(that, 0x20), getMember<void *>(that, 0x90)),
+			getMember<void *>(that, NG_OFF(IGHardwareGuCCTBuffer, 0x28)) || getMember<void *>(that, NG_OFF(IGHardwareGuCCTBuffer, 0x30)) ||
+			getMember<void *>(that, NG_OFF(IGHardwareGuCCTBuffer, 0x40)) || !NGWorkQueue::consumeFailedInit(
+			getMember<void *>(that, NG_OFF(IGHardwareGuCCTBuffer, 0x10)), getMember<void *>(that, NG_OFF(IGHardwareGuCCTBuffer, 0x18)),
+			getMember<void *>(that, NG_OFF(IGHardwareGuCCTBuffer, 0x20)), getMember<void *>(that, NG_OFF(IGHardwareGuCCTBuffer, 0x90))),
 			"ngreen", "Refusing destruction of active or incompletely unwound VF CTB");
 		using BaseFree = void (*)(void *);
 		reinterpret_cast<BaseFree>(callback->vfOSObjectFree)(that);
@@ -2047,17 +2281,17 @@ void TglAccel::vfCtbChannelInit(void *that) {
 	    !gVfCtbAllocatedBacking ||
 	    getMember<uint64_t>(gVfCtbAllocatedBacking, kVfMappedBufferLengthOffset) <
 	        kVfCtbBackingBytes ||
-	    getMember<OSObject *>(that, 0x40) != gVfCtbAllocatedBacking || gVfCtbBacking) {
+	    getMember<OSObject *>(that, NG_OFF(IGHardwareGuCCTBuffer, 0x40)) != gVfCtbAllocatedBacking || gVfCtbBacking) {
 		vfMarkProtocolFault("CTB channel initialization without its enlarged allocation");
 		return;
 	}
-	auto *backing = getMember<OSObject *>(that, 0x40);
+	auto *backing = getMember<OSObject *>(that, NG_OFF(IGHardwareGuCCTBuffer, 0x40));
 	// Native ctChannelInit writes through its CPU mapping before checking it,
 	// and truncates GPU addresses to 32 bits. Do not call it to discover either
 	// address; use inspected accessors and validate before the first byte write.
 	if (!callback->vfSharedMappedBufferGetVirtualAddress ||
 	    !callback->vfMappedBufferGetGPUVirtualAddress ||
-	    !getMember<void *>(backing, 0x30)) {
+	    !getMember<void *>(backing, NG_OFF(IGMappedBuffer, 0x30))) {
 		vfMarkProtocolFault("CTB missing CPU/GPU mapping accessor or mapping object");
 		return;
 	}
@@ -2095,17 +2329,17 @@ void TglAccel::vfCtbChannelInit(void *that) {
 	g2hDesc[0] = gVfCtbGpuBase + kVfCtbG2HBufferOffset;
 	g2hDesc[3] = kVfCtbG2HBufferBytes;
 
-	getMember<uint8_t *>(that, 0x48) = reinterpret_cast<uint8_t *>(h2gDesc);
-	getMember<uint8_t *>(that, 0x50) = baseCpu + kVfCtbH2GBufferOffset;
-	getMember<uint8_t *>(that, 0x58) = reinterpret_cast<uint8_t *>(g2hDesc);
-	getMember<uint8_t *>(that, 0x60) = baseCpu + kVfCtbG2HBufferOffset;
+	getMember<uint8_t *>(that, NG_OFF(IGHardwareGuCCTBuffer, 0x48)) = reinterpret_cast<uint8_t *>(h2gDesc);
+	getMember<uint8_t *>(that, NG_OFF(IGHardwareGuCCTBuffer, 0x50)) = baseCpu + kVfCtbH2GBufferOffset;
+	getMember<uint8_t *>(that, NG_OFF(IGHardwareGuCCTBuffer, 0x58)) = reinterpret_cast<uint8_t *>(g2hDesc);
+	getMember<uint8_t *>(that, NG_OFF(IGHardwareGuCCTBuffer, 0x60)) = baseCpu + kVfCtbG2HBufferOffset;
 	// Only modern H2G/G2H are supported; never leave native aliases for the
 	// unused channels pointing into the freshly repurposed backing.
-	getMember<void *>(that, 0x68) = nullptr;
-	getMember<void *>(that, 0x70) = nullptr;
-	getMember<void *>(that, 0x78) = nullptr;
-	getMember<void *>(that, 0x80) = nullptr;
-	getMember<uint32_t>(that, 0x88) = getMember<uint32_t>(that, 0x38);
+	getMember<void *>(that, NG_OFF(IGHardwareGuCCTBuffer, 0x68)) = nullptr;
+	getMember<void *>(that, NG_OFF(IGHardwareGuCCTBuffer, 0x70)) = nullptr;
+	getMember<void *>(that, NG_OFF(IGHardwareGuCCTBuffer, 0x78)) = nullptr;
+	getMember<void *>(that, NG_OFF(IGHardwareGuCCTBuffer, 0x80)) = nullptr;
+	getMember<uint32_t>(that, NG_OFF(IGHardwareGuCCTBuffer, 0x88)) = getMember<uint32_t>(that, NG_OFF(IGHardwareGuCCTBuffer, 0x38));
 	// The filter may already be installed. Publish its CPU pointer only after
 	// every descriptor and object channel pointer is fully initialized.
 	OSSynchronizeIO();

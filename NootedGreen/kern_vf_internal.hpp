@@ -7,6 +7,7 @@
 #define kern_vf_internal_hpp
 
 #include "kern_tgl_accel.hpp"
+#include "kern_layout.hpp"
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOUserClient.h>
 #include <sys/proc.h>
@@ -100,9 +101,9 @@ constexpr uint8_t kGen12SQIDICount = 8;
 // [0xdc, 0x1dc), followed by the steal cursor and the fixed 256-entry owner
 // table.  Keep these bounds explicit: initDoorbells() trusts DISTRDB and will
 // otherwise clear far beyond the 0xa58-byte object when a VF reads 0xffffffff.
-constexpr size_t kGucDoorbellAllocatorOffset = 0xDC;
+#define kGucDoorbellAllocatorOffset NG_OFF(IGHardwareGuC, 0xDC)
 
-constexpr size_t kGucDoorbellTopologyOffset = 0x9E0;
+#define kGucDoorbellTopologyOffset NG_OFF(IGHardwareGuC, 0x9E0)
 
 extern IORecursiveLock *gVfPageTableUpdateLock;
 
@@ -179,6 +180,7 @@ extern bool gVfMemIrqConfigured;
 extern volatile UInt32 gVfMemIrqRequested;
 
 extern volatile UInt32 gVfMmioIrqReady;
+extern volatile uint32_t gVfCatContext;
 
 extern volatile UInt32 gVfProtocolFault;
 extern uint32_t gVfTerminatedOffset;
@@ -253,29 +255,29 @@ extern uint32_t gVfContextLifecycleLogs;
 
 extern NGVfTimeoutObservation::Reference gVfTimeoutReferences[NGVfTimeoutObservation::engineCount];
 
-constexpr size_t kVfContextDescriptorOffset = 0x89;
+#define kVfContextDescriptorOffset NG_OFF(IGHardwareContext, 0x89)
 
-constexpr size_t kVfContextImageBufferOffset = 0x98;
+#define kVfContextImageBufferOffset NG_OFF(IGHardwareContext, 0x98)
 
-constexpr size_t kVfContextRingObjectOffset = 0xB0;
+#define kVfContextRingObjectOffset NG_OFF(IGHardwareContext, 0xB0)
 
-constexpr size_t kVfRingMappedBufferOffset = 0x80;
+#define kVfRingMappedBufferOffset NG_OFF(IGHardwareRingBuffer, 0x80)
 
-constexpr size_t kVfRingSizeOffset = 0x8C;
+#define kVfRingSizeOffset NG_OFF(IGHardwareRingBuffer, 0x8C)
 
-constexpr size_t kVfRingMaskOffset = 0x90;
+#define kVfRingMaskOffset NG_OFF(IGHardwareRingBuffer, 0x90)
 
-constexpr size_t kVfRingStampIndexOffset = 0x38;
+#define kVfRingStampIndexOffset NG_OFF(IGHardwareRingBuffer, 0x38)
 
-constexpr size_t kVfContextTaskOffset = 0x58;
+#define kVfContextTaskOffset NG_OFF(IGHardwareContext, 0x58)
 
-constexpr size_t kVfTaskScratchBufferOffset = 0x280;
+#define kVfTaskScratchBufferOffset NG_OFF(IGAccelTask, 0x280)
 
-constexpr size_t kVfTaskStampBufferOffset = 0x288;
+#define kVfTaskStampBufferOffset NG_OFF(IGAccelTask, 0x288)
 
 // Tahoe IGMappedBuffer::initWithOptions stores the requested byte length at
 // +0x20 (0x13c48); fillIfRequested consumes the same field as a byte bound.
-constexpr size_t kVfMappedBufferLengthOffset = 0x20;
+#define kVfMappedBufferLengthOffset NG_OFF(IGMappedBuffer, 0x20)
 
 // Accelerator feature byte +0x1190 bit 5 selects Tahoe's legacy page-
 // ownership and async-slice programming path. That path acquires physical
@@ -618,6 +620,10 @@ volatile uint64_t *vfDirectPteBase(void *that);
 void vfDumpResetContext(uint32_t id, mach_vm_address_t getterAddress);
 
 void vfWakeVideoBatch(uint64_t root, volatile uint32_t *ring, uint32_t ringSize, uint32_t from, uint32_t to);
+void vfIclDryRun(uint32_t id, uint64_t root, volatile uint32_t *ring, uint32_t ringSize, uint32_t from, uint32_t to, bool renderEngine);
+void vfIclRegisterSysctl();
+bool vfIclDumpWanted();
+void vfIclProbeBatch(uint32_t id, uint64_t root, uint64_t bb);
 
 bool vfKnownIdleSnapshot(mach_vm_address_t mappedBufferGetter, const uint32_t *descriptor = nullptr);
 

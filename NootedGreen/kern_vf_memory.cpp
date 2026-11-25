@@ -1,6 +1,7 @@
 //  Copyright © 2026 Stezza @ inc. Licensed under the Thou Shalt Not Profit License version 1.0. See LICENSE for
 //  details.
 #include "kern_vf_internal.hpp"
+#include "kern_layout.hpp"
 
 bool TglAccel::vfAllocMoreCommandBuffers(void *pool)
 {
@@ -273,28 +274,28 @@ bool TglAccel::IGMemoryManagerInitSegments(void *that)
 	// initializer to fail instead of merely returning false here.
 	const auto plan = NGGgtt::vfSegmentPlan(gVfGGTTBase, gVfGGTTSize);
 	if (!plan.valid) {
-		getMember<uint64_t>(that, 0xA0) = 0;
-		getMember<uint64_t>(that, 0xA8) = 0;
-		getMember<uint64_t>(that, 0xB0) = 0;
-		getMember<uint64_t>(that, 0xB8) = 0;
-		getMember<uint64_t>(that, 0xC0) = 0;
-		getMember<uint64_t>(that, 0xC8) = 0;
-		getMember<uint64_t>(that, 0xD0) = 0;
-		getMember<uint64_t>(that, 0xD8) = 0;
+		getMember<uint64_t>(that, NG_OFF(IGMemoryManager, 0xA0)) = 0;
+		getMember<uint64_t>(that, NG_OFF(IGMemoryManager, 0xA8)) = 0;
+		getMember<uint64_t>(that, NG_OFF(IGMemoryManager, 0xB0)) = 0;
+		getMember<uint64_t>(that, NG_OFF(IGMemoryManager, 0xB8)) = 0;
+		getMember<uint64_t>(that, NG_OFF(IGMemoryManager, 0xC0)) = 0;
+		getMember<uint64_t>(that, NG_OFF(IGMemoryManager, 0xC8)) = 0;
+		getMember<uint64_t>(that, NG_OFF(IGMemoryManager, 0xD0)) = 0;
+		getMember<uint64_t>(that, NG_OFF(IGMemoryManager, 0xD8)) = 0;
 		vfMarkProtocolFault("VF assignment cannot satisfy memory-manager segments");
 		return false;
 	}
 
-	getMember<uint64_t>(that, 0xA0) = plan.globalStart;
-	getMember<uint64_t>(that, 0xA8) = plan.globalLength;
-	getMember<uint64_t>(that, 0xB0) = plan.globalStart;
-	getMember<uint64_t>(that, 0xB8) = plan.globalLength;
-	getMember<uint64_t>(that, 0xC0) = plan.unified32Start;
-	getMember<uint64_t>(that, 0xC8) = plan.unified32Length;
+	getMember<uint64_t>(that, NG_OFF(IGMemoryManager, 0xA0)) = plan.globalStart;
+	getMember<uint64_t>(that, NG_OFF(IGMemoryManager, 0xA8)) = plan.globalLength;
+	getMember<uint64_t>(that, NG_OFF(IGMemoryManager, 0xB0)) = plan.globalStart;
+	getMember<uint64_t>(that, NG_OFF(IGMemoryManager, 0xB8)) = plan.globalLength;
+	getMember<uint64_t>(that, NG_OFF(IGMemoryManager, 0xC0)) = plan.unified32Start;
+	getMember<uint64_t>(that, NG_OFF(IGMemoryManager, 0xC8)) = plan.unified32Length;
 	// This is the native 48-bit canonical PPGTT range. It is virtual address
 	// space and must not be clipped to the VF's GGTT aperture.
-	getMember<uint64_t>(that, 0xD0) = 0x40000000ULL;
-	getMember<uint64_t>(that, 0xD8) = 0xFFFFFFFFC0000000ULL;
+	getMember<uint64_t>(that, NG_OFF(IGMemoryManager, 0xD0)) = 0x40000000ULL;
+	getMember<uint64_t>(that, NG_OFF(IGMemoryManager, 0xD8)) = 0xFFFFFFFFC0000000ULL;
 
 	SYSLOG("ngreen", "V217: patched IGMemoryManager GGTT ranges global=[0x%llx,+0x%llx] unified=[0x%llx,+0x%llx]",
 	       static_cast<unsigned long long>(plan.globalStart),
@@ -358,7 +359,7 @@ bool TglAccel::IGHardwareGlobalPageTableInitWithOptions(void *that,
 
 volatile uint64_t *vfDirectPteBase(void *that)
 {
-	auto *pteBase = that ? getMember<volatile uint64_t *>(that, 0x28) : nullptr;
+	auto *pteBase = that ? getMember<volatile uint64_t *>(that, NG_OFF(IGHardwareGlobalPageTable, 0x28)) : nullptr;
 	auto *cb = NGreen::callback;
 	if (!pteBase || !cb || !cb->getRMMIOAddress() ||
 	    cb->getRMMIOLength() < kVfDirectBar0Bytes ||
@@ -607,7 +608,7 @@ bool TglAccel::IGHardwareGlobalPageTableMapRangeRotated(void *that,
 	}
 
 	auto *pteBase = vfDirectPteBase(that);
-	const uint64_t dummyPage = getMember<uint64_t>(that, 0x38);
+	const uint64_t dummyPage = getMember<uint64_t>(that, NG_OFF(IGHardwareGlobalPageTable, 0x38));
 	if (!pteBase || !NGGgtt::nativePhysicalRange(dummyPage, 0x1000)) {
 		vfMarkProtocolFault("VF rotated GGTT PTE aperture mismatch");
 		return false;
@@ -726,7 +727,7 @@ void TglAccel::IGHardwareGlobalPageTableUnmapRange(void *that,
 		gVfCtbStopped != 0, gVfProtocolFault != 0,
 		gVfDmaQuiesced != 0);
 	auto *pteBase = vfDirectPteBase(that);
-	const uint64_t dummyPage = getMember<uint64_t>(that, 0x38);
+	const uint64_t dummyPage = getMember<uint64_t>(that, NG_OFF(IGHardwareGlobalPageTable, 0x38));
 	PANIC_COND(invalidation == NGGgtt::TlbInvalidation::Unsafe,
 		"ngreen", "VF GGTT unmap started without a usable TLB transport");
 	PANIC_COND(!pteBase || !NGGgtt::nativePhysicalRange(dummyPage, 0x1000),
@@ -774,7 +775,7 @@ bool TglAccel::IGHardwareGlobalPageTableMapRangeDummy(void *that,
 		return false;
 	}
 	auto *pteBase = vfDirectPteBase(that);
-	const uint64_t dummyPage = getMember<uint64_t>(that, 0x38);
+	const uint64_t dummyPage = getMember<uint64_t>(that, NG_OFF(IGHardwareGlobalPageTable, 0x38));
 	if (!pteBase || !NGGgtt::nativePhysicalRange(dummyPage, 0x1000)) {
 		vfMarkProtocolFault("invalid VF dummy GGTT PTE aperture or DMA address");
 		return false;
@@ -1015,7 +1016,7 @@ void *TglAccel::vfNewPageTableForTask(void *that, void *task)
 	}
 	IORecursiveLockLock(gVfPageTableUpdateLock);
 
-	auto *accelerator = getMember<void *>(that, 0x10);
+	auto *accelerator = getMember<void *>(that, NG_OFF(IGMemoryManager, 0x10));
 	using GetAddressMode = uint32_t (*)(const void *);
 	const uint32_t addressMode = reinterpret_cast<GetAddressMode>(
 		callback->vfGetHardwareContextAddressMode)(task);
@@ -1037,11 +1038,11 @@ void *TglAccel::vfNewPageTableForTask(void *that, void *task)
 	void *source = nullptr;
 	const bool kernelTask = IGAccelTaskIsKernelGPUTask(task);
 	if (kernelTask) {
-		source = getMember<void *>(that, 0x98);
+		source = getMember<void *>(that, NG_OFF(IGMemoryManager, 0x98));
 	} else if (accelerator) {
-		auto *bootstrapTask = getMember<void *>(accelerator, 0x150);
+		auto *bootstrapTask = getMember<void *>(accelerator, NG_OFF(IntelAccelerator, 0x150));
 		if (bootstrapTask)
-			source = getMember<void *>(bootstrapTask, 0x260);
+			source = getMember<void *>(bootstrapTask, NG_OFF(IGAccelTask, 0x260));
 	}
 
 	auto *destinationVtable =
@@ -1049,7 +1050,7 @@ void *TglAccel::vfNewPageTableForTask(void *that, void *task)
 	auto *sourceVtable = source ?
 		*reinterpret_cast<mach_vm_address_t **>(source) : nullptr;
 	const NGIGAddressRange managerRange =
-		getMember<NGIGAddressRange>(that, 0xA0);
+		getMember<NGIGAddressRange>(that, NG_OFF(IGMemoryManager, 0xA0));
 	const bool sourceIsGlobal = source && source == gVfGlobalPageTable;
 	const bool sourceOwnerValid = kernelTask ? sourceIsGlobal :
 		(source && !sourceIsGlobal);
@@ -1063,15 +1064,15 @@ void *TglAccel::vfNewPageTableForTask(void *that, void *task)
 		sourceOwnerValid && rangeValid;
 
 	const bool destinationUsesDescriptors =
-		(getMember<uint32_t>(pageTable, 0x28) & 1U) != 0;
+		(getMember<uint32_t>(pageTable, NG_OFF(IGHardwarePerProcessPageTable, 0x28)) & 1U) != 0;
 	const bool sourceUsesDescriptors = source &&
-		(getMember<uint32_t>(source, 0x28) & 1U) != 0;
+		(getMember<uint32_t>(source, NG_OFF(IGHardwarePerProcessPageTable, 0x28)) & 1U) != 0;
 	const bool destinationRootEmpty =
 		addressMode == 3 &&
-		getMember<uint64_t>(pageTable, 0x40) == 0 &&
-		getMember<uint64_t>(pageTable, 0x48) == 0 &&
-		getMember<uint64_t>(pageTable, 0x50) == 0 &&
-		getMember<uint64_t>(pageTable, 0x58) == 0;
+		getMember<uint64_t>(pageTable, NG_OFF(IGHardwarePerProcessPageTable, 0x40)) == 0 &&
+		getMember<uint64_t>(pageTable, NG_OFF(IGHardwarePerProcessPageTable, 0x48)) == 0 &&
+		getMember<uint64_t>(pageTable, NG_OFF(IGHardwarePerProcessPageTable, 0x50)) == 0 &&
+		getMember<uint64_t>(pageTable, NG_OFF(IGHardwarePerProcessPageTable, 0x58)) == 0;
 	const bool emptyKernelBootstrap = synchronized &&
 		NGGgtt::emptyKernelPpgttBootstrap(
 			kernelTask, sourceIsGlobal, assignedRangeExact, addressMode,
@@ -1172,7 +1173,7 @@ void *TglAccel::vfNewPageTableForTask(void *that, void *task)
 void TglAccel::vfSynchronizeAllTasks(void *that)
 {
 	PANIC_COND(!that || !callback->oVfSynchronizeAllTasks ||
-	           getMember<void *>(that, 0x10) != gVfAccelerator,
+	           getMember<void *>(that, NG_OFF(IGMemoryManager, 0x10)) != gVfAccelerator,
 		"ngreen", "Missing or foreign VF all-task synchronization owner");
 	PANIC_COND(!vfEnsurePageTableUpdateLock(), "ngreen",
 		"VF all-task synchronization cannot enter the page-table transaction");
@@ -1197,14 +1198,14 @@ void TglAccel::vfSynchronizeEachEntry(void *that, const void *source,
 
 	auto *destinationVtable = *reinterpret_cast<mach_vm_address_t **>(that);
 	auto *sourceVtable = *reinterpret_cast<mach_vm_address_t *const *>(source);
-	auto *accelerator = getMember<void *>(that, 0x10);
+	auto *accelerator = getMember<void *>(that, NG_OFF(IGHardwarePerProcessPageTable, 0x10));
 	const bool rangeValid =
 		(range.start & (PAGE_SIZE - 1U)) == 0 &&
 		(range.length & (PAGE_SIZE - 1U)) == 0 &&
 		range.length <= UINT64_MAX - range.start;
 	bool synchronized = destinationVtable && sourceVtable && rangeValid &&
 		accelerator == gVfAccelerator &&
-		getMember<void *>(const_cast<void *>(source), 0x10) == accelerator;
+		getMember<void *>(const_cast<void *>(source), NG_OFF(IGHardwarePerProcessPageTable, 0x10)) == accelerator;
 
 	using ReadEntry = bool (*)(const void *, uint64_t, uint64_t &, uint64_t &);
 	using WriteEntry = bool (*)(void *, const NGIGAddressRange &,
@@ -1406,29 +1407,29 @@ void TglAccel::vfUpdateMappingCacheType(void *that, uint32_t requestedType)
 	IORecursiveLockLock(gVfPageTableUpdateLock);
 
 	constexpr uint32_t cacheFlagMask = 3U << 25;
-	const uint32_t oldResourceFlags = getMember<uint32_t>(that, 0x108);
+	const uint32_t oldResourceFlags = getMember<uint32_t>(that, NG_OFF(IGAccelResource, 0x108));
 	const uint32_t newResourceFlags =
 		(oldResourceFlags & ~cacheFlagMask) |
 		((requestedType & 3U) << 25);
-	auto *mapping = getMember<void *>(that, 0x40);
+	auto *mapping = getMember<void *>(that, NG_OFF(IGAccelResource, 0x40));
 	if (!mapping) {
 		// Preserve native behavior for a resource whose mapping has not yet
 		// been created: only its advertised low two cache bits change.
-		getMember<uint32_t>(that, 0x108) = newResourceFlags;
+		getMember<uint32_t>(that, NG_OFF(IGAccelResource, 0x108)) = newResourceFlags;
 		IORecursiveLockUnlock(gVfPageTableUpdateLock);
 		return;
 	}
 
-	const uint32_t oldMappingType = getMember<uint32_t>(mapping, 0x114);
+	const uint32_t oldMappingType = getMember<uint32_t>(mapping, NG_OFF(IGAccelMemoryMap, 0x114));
 	if (oldMappingType == requestedType) {
-		getMember<uint32_t>(that, 0x108) = newResourceFlags;
+		getMember<uint32_t>(that, NG_OFF(IGAccelResource, 0x108)) = newResourceFlags;
 		IORecursiveLockUnlock(gVfPageTableUpdateLock);
 		return;
 	}
-	const bool installed = (getMember<uint32_t>(mapping, 0x10) & 4U) != 0;
+	const bool installed = (getMember<uint32_t>(mapping, NG_OFF(IGAccelMemoryMap, 0x10)) & 4U) != 0;
 	if (!installed) {
-		getMember<uint32_t>(that, 0x108) = newResourceFlags;
-		getMember<uint32_t>(mapping, 0x114) = requestedType;
+		getMember<uint32_t>(that, NG_OFF(IGAccelResource, 0x108)) = newResourceFlags;
+		getMember<uint32_t>(mapping, NG_OFF(IGAccelMemoryMap, 0x114)) = requestedType;
 		IORecursiveLockUnlock(gVfPageTableUpdateLock);
 		return;
 	}
@@ -1440,7 +1441,7 @@ void TglAccel::vfUpdateMappingCacheType(void *that, uint32_t requestedType)
 		nullptr;
 	const bool admitted = updateGPUPageTable && gVfGGTTReady &&
 		!gVfSubmissionStopped && !gVfProtocolFault &&
-		gVfAccelerator && getMember<void *>(mapping, 0x88) == gVfAccelerator &&
+		gVfAccelerator && getMember<void *>(mapping, NG_OFF(IGAccelMemoryMap, 0x88)) == gVfAccelerator &&
 		(!gVfCtbEverEnabled || vfNativeGpuWorkReady());
 	if (!admitted) {
 		IORecursiveLockUnlock(gVfPageTableUpdateLock);
@@ -1452,8 +1453,8 @@ void TglAccel::vfUpdateMappingCacheType(void *that, uint32_t requestedType)
 
 	// Match the native order: software state changes before the installed
 	// mapping is fanned out across every task page table.
-	getMember<uint32_t>(that, 0x108) = newResourceFlags;
-	getMember<uint32_t>(mapping, 0x114) = requestedType;
+	getMember<uint32_t>(that, NG_OFF(IGAccelResource, 0x108)) = newResourceFlags;
+	getMember<uint32_t>(mapping, NG_OFF(IGAccelMemoryMap, 0x114)) = requestedType;
 	if (updateGPUPageTable(mapping)) {
 		IORecursiveLockUnlock(gVfPageTableUpdateLock);
 		return;
@@ -1464,8 +1465,8 @@ void TglAccel::vfUpdateMappingCacheType(void *that, uint32_t requestedType)
 	// range with the old type restores every entry written before the pinned
 	// pre-write page-walk failure. Neither backing nor installed ownership may
 	// be released by this void operation.
-	getMember<uint32_t>(mapping, 0x114) = oldMappingType;
-	getMember<uint32_t>(that, 0x108) = oldResourceFlags;
+	getMember<uint32_t>(mapping, NG_OFF(IGAccelMemoryMap, 0x114)) = oldMappingType;
+	getMember<uint32_t>(that, NG_OFF(IGAccelResource, 0x108)) = oldResourceFlags;
 	const bool replayedOldType = updateGPUPageTable(mapping);
 	OSSynchronizeIO();
 	bool enginesRetired = !gVfCtbEverEnabled || gVfDmaQuiesced;
@@ -1502,23 +1503,23 @@ bool TglAccel::vfWaitForRingSpace(void *that, uint32_t requestedDwords)
 	           gVfIdentity != VfIdentity::Virtual || gVfSubmissionStopped ||
 	           gVfProtocolFault || !vfCanUseSleepingLock(),
 		"ngreen", "Invalid VF ring reservation admission");
-	auto *accelerator = getMember<void *>(that, 0x10);
-	const uint8_t engine = getMember<uint8_t>(that, 0x40);
-	const uint32_t cursor = getMember<uint32_t>(that, 0x64);
-	const uint32_t ringBytes = getMember<uint32_t>(that, 0x8C);
-	const uint32_t ringMask = getMember<uint32_t>(that, 0x90);
-	PANIC_COND(!accelerator || !getMember<void *>(that, 0x18) ||
-	           !getMember<void *>(that, 0x80) || engine >= 6 ||
+	auto *accelerator = getMember<void *>(that, NG_OFF(IGHardwareRingBuffer, 0x10));
+	const uint8_t engine = getMember<uint8_t>(that, NG_OFF(IGHardwareRingBuffer, 0x40));
+	const uint32_t cursor = getMember<uint32_t>(that, NG_OFF(IGHardwareRingBuffer, 0x64));
+	const uint32_t ringBytes = getMember<uint32_t>(that, NG_OFF(IGHardwareRingBuffer, 0x8C));
+	const uint32_t ringMask = getMember<uint32_t>(that, NG_OFF(IGHardwareRingBuffer, 0x90));
+	PANIC_COND(!accelerator || !getMember<void *>(that, NG_OFF(IGHardwareRingBuffer, 0x18)) ||
+	           !getMember<void *>(that, NG_OFF(IGHardwareRingBuffer, 0x80)) || engine >= 6 ||
 	           ringBytes < 16 || ringMask != ringBytes - 1U ||
-	           getMember<uint8_t>(that, 0x6D) != 0 ||
-	           getMember<uint8_t>(that, 0x6E) != 0,
+	           getMember<uint8_t>(that, NG_OFF(IGHardwareRingBuffer, 0x6D)) != 0 ||
+	           getMember<uint8_t>(that, NG_OFF(IGHardwareRingBuffer, 0x6E)) != 0,
 		"ngreen", "Malformed VF ring reservation state");
 
 	const uint64_t engineMask = 1ULL << engine;
 	const bool tlbPending =
-		(getMember<uint64_t>(accelerator, 0x1340) & engineMask) != 0;
-	const bool auxPending =
-		(getMember<uint64_t>(accelerator, 0x1380) & engineMask) != 0;
+		(getMember<uint64_t>(accelerator, NG_OFF(IntelAccelerator, 0x1340)) & engineMask) != 0;
+	const bool auxPending = ngKext == NGKext::TGL &&
+		(getMember<uint64_t>(accelerator, NG_OFF(IntelAccelerator, 0x1380)) & engineMask) != 0;
 	uint32_t flushTlbDwords = 0;
 	if (tlbPending) {
 		using GetFlushTLBSpace = uint32_t (*)(void *);
@@ -1532,7 +1533,7 @@ bool TglAccel::vfWaitForRingSpace(void *that, uint32_t requestedDwords)
 			"ngreen", "Unexpected VF ring TLB reservation size");
 	}
 	const bool extendedRenderTrailer = engine == 0 &&
-		(getMember<uint64_t>(accelerator, 0x1190) & (1ULL << 14)) != 0;
+		(getMember<uint64_t>(accelerator, NG_OFF(IntelAccelerator, 0x1190)) & (1ULL << 14)) != 0;
 	const auto callerRequest =
 		NGVfSubmission::guardedRingCallerRequest(requestedDwords);
 	PANIC_COND(!callerRequest.valid, "ngreen",
@@ -1554,8 +1555,8 @@ bool TglAccel::vfWaitForRingSpace(void *that, uint32_t requestedDwords)
 			vfWaitForRingSpace,
 			callback->oVfWaitForRingSpace)(that, callerRequest.dwords);
 	vfSlowMark("rspace native");
-	const uint32_t available = getMember<uint32_t>(that, 0x88);
-	const uint32_t committedCursor = getMember<uint32_t>(that, 0x64);
+	const uint32_t available = getMember<uint32_t>(that, NG_OFF(IGHardwareRingBuffer, 0x88));
+	const uint32_t committedCursor = getMember<uint32_t>(that, NG_OFF(IGHardwareRingBuffer, 0x64));
 	// Only Apple's own accounting counts: the modelled reservation above can
 	// exceed what Apple reserves (it asked for 69 dwords with exactly 276
 	// bytes free and was right to proceed).
@@ -1566,13 +1567,13 @@ bool TglAccel::vfWaitForRingSpace(void *that, uint32_t requestedDwords)
 			       engine, nativeResult, available, callerRequest.dwords, committedCursor);
 		return false;
 	}
-	PANIC_COND(getMember<void *>(that, 0x10) != accelerator ||
-	           getMember<uint8_t>(that, 0x40) != engine ||
-	           getMember<uint32_t>(that, 0x8C) != ringBytes ||
-	           getMember<uint32_t>(that, 0x90) != ringMask ||
+	PANIC_COND(getMember<void *>(that, NG_OFF(IGHardwareRingBuffer, 0x10)) != accelerator ||
+	           getMember<uint8_t>(that, NG_OFF(IGHardwareRingBuffer, 0x40)) != engine ||
+	           getMember<uint32_t>(that, NG_OFF(IGHardwareRingBuffer, 0x8C)) != ringBytes ||
+	           getMember<uint32_t>(that, NG_OFF(IGHardwareRingBuffer, 0x90)) != ringMask ||
 	           committedCursor >= ringBytes || (committedCursor & 3U) != 0 ||
-	           getMember<uint8_t>(that, 0x6D) != (tlbPending ? 1U : 0U) ||
-	           getMember<uint8_t>(that, 0x6E) != (auxPending ? 1U : 0U),
+	           getMember<uint8_t>(that, NG_OFF(IGHardwareRingBuffer, 0x6D)) != (tlbPending ? 1U : 0U) ||
+	           getMember<uint8_t>(that, NG_OFF(IGHardwareRingBuffer, 0x6E)) != (auxPending ? 1U : 0U),
 		"ngreen", "VF ring reservation returned without proven capacity");
 	vfSlowMark("rspace post");
 	return true;
@@ -1618,8 +1619,8 @@ void TglAccel::vfAccelTaskFree(void *that)
 	// names this task. With no producer left, the engine completion cannot be
 	// followed by a refill from the soon-to-be-freed tables.
 	OSSynchronizeIO();
-	const bool ownsPageTable = getMember<void *>(that, 0x260) ||
-	                           getMember<void *>(that, 0x278);
+	const bool ownsPageTable = getMember<void *>(that, NG_OFF(IGAccelTask, 0x260)) ||
+	                           getMember<void *>(that, NG_OFF(IGAccelTask, 0x278));
 	if (ownsPageTable && gVfCtbEverEnabled && !gVfDmaQuiesced) {
 		PANIC_COND(!vfPpgttTaskHasNoDirectContexts(that), "ngreen",
 			"VF task reached page-table free with a live GuC context");
