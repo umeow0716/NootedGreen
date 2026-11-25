@@ -201,6 +201,25 @@ namespace {
 		return 0;
 	}
 
+	// debug.ngicl_peek: in {u64 va, u32 ctx} -> out 4096 bytes at va in that
+	// context's PPGTT (root recorded at its last submission).
+	struct { uint32_t id; uint64_t root; } gIclRoots[256];
+	int iclPeekSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+		struct { uint64_t va; uint32_t ctx, pad; } in {};
+		if (!req->newptr || req->newlen != sizeof(in))
+			return EINVAL;
+		int err = SYSCTL_IN(req, &in, sizeof(in));
+		if (err)
+			return err;
+		const auto &slot = gIclRoots[in.ctx % 256];
+		if (slot.id != in.ctx || !slot.root)
+			return ENOENT;
+		static uint32_t page[1024];
+		if (!vfPpgttRead(slot.root, in.va, page, 1024))
+			return EFAULT;
+		return SYSCTL_OUT(req, page, sizeof(page));
+	}
+	SYSCTL_PROC(_debug, OID_AUTO, ngicl_peek, CTLTYPE_OPAQUE | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, iclPeekSysctl, "S", "");
 	SYSCTL_PROC(_debug, OID_AUTO, ngicl_isa, CTLTYPE_OPAQUE | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, iclIsaSysctl, "S", "");
 	// debug.ngicl_dumpproc=name: dump every batch that process submits.
 	char gIclDumpProc[32];
@@ -280,6 +299,7 @@ void vfIclRegisterSysctl() {
 		sysctl_register_oid(&sysctl__debug_ngicl_expproc);
 		sysctl_register_oid(&sysctl__debug_ngicl_noopmask);
 		sysctl_register_oid(&sysctl__debug_ngicl_kernels);
+		sysctl_register_oid(&sysctl__debug_ngicl_peek);
 		// ngicldump=<proc>: dump that process's first batches from boot.
 		if (PE_parse_boot_argn("ngicldump", gIclDumpProc, sizeof(gIclDumpProc)))
 			gIclDumpBoot = 48;
@@ -538,6 +558,8 @@ namespace {
 		// Surface Pitch field 0x3FFFF (256 KiB rows); rendering then writes far
 		// past the surface into unbacked read-only scratch tables: GuC CAT. Use
 		// the packed pitch of the surface width instead (Y-tile: 128-byte rows).
+		// The front bundle fixes the texture's cached states at the source (that
+		// also covers the bindless heap); this is the kernel-side backstop.
 		void fixPitch(uint32_t table, uint32_t op) {
 			static int off = -1;
 			if (off < 0)
@@ -555,10 +577,6 @@ namespace {
 				const uint32_t pitch = ((((ss[2] & 0x3FFF) + 1) * bpp) + 127) & ~127U;
 				const uint32_t dw3 = (ss[3] & ~0x3FFFFU) | (pitch - 1);
 				vfPpgttWrite(root, surfaceBase + (bt[e] & ~0x3FU) + 12, &dw3, 1);
-				if (gIclExp & 65536) { // EXPERIMENT: bind display surfaces linear
-					const uint32_t dw0 = ss[0] & ~(3U << 12);
-					vfPpgttWrite(root, surfaceBase + (bt[e] & ~0x3FU), &dw0, 1);
-				}
 				static uint32_t logs = 0;
 				if (logs++ < 4)
 					SYSLOG("ngreen", "ICLPITCH: op %04x bt[%u] ss %08x %08x %08x -> pitch %u", op, e, ss[0], ss[1], ss[2], pitch);
@@ -951,6 +969,7 @@ void vfIclDryRun(uint32_t id, uint64_t root, volatile uint32_t *ring, uint32_t r
 	const uint32_t words = ringSize / 4;
 	if (!root || !ring || !words || (words & (words - 1)))
 		return;
+	gIclRoots[id % 256] = {id, root};
 	static uint32_t dumped = 0, dropped = 0;
 	static constexpr uint32_t kBatchWords = 65536; // 256 KiB
 	static uint32_t batch[kBatchWords];

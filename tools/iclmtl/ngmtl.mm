@@ -1,0 +1,566 @@
+// NootedGreen ICL Metal front bundle.
+//
+// Metal loads this bundle (MetalPluginName = NootedGreenICLMTLDriver) in place
+// of Apple's AppleIntelICLGraphicsMTLDriver. Its constructor loads Apple's
+// driver, so the principal class MTLIGAccelDevice is Apple's, and hooks
+// decodeKernelBinary, the single point every kernel binary (compiler output,
+// libraries, built-in copy and MPS kernels) passes through, to swap in the
+// Gen12 translation of the Gen11 kernel heap.
+#include "ng_g11to12.hpp"
+#include <algorithm>
+#include <dlfcn.h>
+#include <objc/runtime.h>
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#include <os/log.h>
+#include <pthread.h>
+#include <cstring>
+#include <cstdio>
+#include <cstdlib>
+#include <unordered_map>
+
+namespace {
+
+const char *const kAppleDriver =
+	"/System/Library/Extensions/AppleIntelICLGraphicsMTLDriver.bundle/Contents/MacOS/AppleIntelICLGraphicsMTLDriver";
+const char *const kDecodeSymbol =
+	"_Z18decodeKernelBinaryPN7iOpenCL23SKernelBinaryHeaderGen9EP16MTLIGAccelDevicePN10CHAL_INTEL24CHAL_DECODED_BINARY_INFOEP26MTLIGCompilerStatisticsRec";
+// push rbp; mov rbp,rsp; push r15; push r14; push r13; push r12; push rbx
+const uint8_t kPrologue[13] = {0x55, 0x48, 0x89, 0xE5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53};
+
+os_log_t gLog;
+
+#pragma pack(push, 1)
+struct KernelHeader { // iOpenCL::SKernelBinaryHeaderGen9
+	uint32_t checkSum;
+	uint64_t shaderHash;
+	uint32_t nameSize, patchListSize, kernelHeapSize, generalStateHeapSize, dynamicStateHeapSize, surfaceStateHeapSize,
+	    kernelUnpaddedSize;
+};
+#pragma pack(pop)
+static_assert(sizeof(KernelHeader) == 40, "header");
+
+struct Cached {
+	uint8_t *binary; // translated copy, or nullptr when the original is used
+};
+pthread_mutex_t gLock = PTHREAD_MUTEX_INITIALIZER;
+std::unordered_map<uint64_t, Cached> gCache;
+
+uint64_t fnv1a(const uint8_t *p, size_t n) {
+	uint64_t h = 0xcbf29ce484222325ULL;
+	for (size_t i = 0; i < n; i++)
+		h = (h ^ p[i]) * 0x100000001b3ULL;
+	return h;
+}
+
+// Patch tokens that hold kernel heap offsets would need remapping; none of the
+// compiler outputs seen so far set them, so refuse kernels that do.
+bool offsetsSafe(const uint8_t *list, uint32_t size) {
+	for (uint32_t q = 0; q + 8 <= size;) {
+		uint32_t token, tokenSize;
+		memcpy(&token, list + q, 4);
+		memcpy(&tokenSize, list + q + 4, 4);
+		if (tokenSize < 8 || q + tokenSize > size)
+			return false;
+		if (token == 22 && tokenSize >= 8 + 14 * 4) { // THREAD_PAYLOAD skip offsets
+			uint32_t skip[2];
+			memcpy(skip, list + q + 8 + 12 * 4, 8);
+			if (skip[0] || skip[1])
+				return false;
+		}
+		q += tokenSize;
+	}
+	return true;
+}
+
+uint8_t *translate(const uint8_t *orig) {
+	KernelHeader h;
+	memcpy(&h, orig, sizeof(h));
+	const uint8_t *heap = orig + sizeof(h) + h.nameSize;
+	const uint32_t rest = h.generalStateHeapSize + h.dynamicStateHeapSize + h.surfaceStateHeapSize;
+	const uint8_t *list = heap + h.kernelHeapSize + rest;
+	const char *name = reinterpret_cast<const char *>(orig + sizeof(h));
+	if (!h.kernelUnpaddedSize || h.kernelUnpaddedSize > h.kernelHeapSize) {
+		os_log_error(gLog, "ngmtl: %{public}.*s: bad kernel sizes %u/%u", static_cast<int>(h.nameSize), name,
+		             h.kernelUnpaddedSize, h.kernelHeapSize);
+		return nullptr;
+	}
+	if (!offsetsSafe(list, h.patchListSize)) {
+		os_log_error(gLog, "ngmtl: %{public}.*s: kernel offset tokens; left untranslated", static_cast<int>(h.nameSize), name);
+		return nullptr;
+	}
+	std::vector<uint8_t> g12;
+	std::string err;
+	if (!ngTranslateGen11(heap, h.kernelUnpaddedSize, g12, err)) {
+		os_log_error(gLog, "ngmtl: %{public}.*s: translation failed: %{public}s", static_cast<int>(h.nameSize), name, err.c_str());
+		char path[1024];
+		snprintf(path, sizeof(path), "/var/tmp/ngmtl/fail-kernel-%.*s.g11.krn", static_cast<int>(std::min<uint32_t>(h.nameSize, 160)), name);
+		for (char *c = path + 15; *c; c++)
+			if (*c == ' ' || *c == '/')
+				*c = '_';
+		if (FILE *f = fopen(path, "wbx")) {
+			fwrite(heap, 1, h.kernelUnpaddedSize, f);
+			fclose(f);
+		}
+		return nullptr;
+	}
+	const uint32_t heapSize = std::max<uint32_t>(h.kernelHeapSize, (static_cast<uint32_t>(g12.size()) + 63) & ~63U);
+	const size_t total = sizeof(h) + h.nameSize + heapSize + rest + h.patchListSize;
+	auto *out = static_cast<uint8_t *>(calloc(1, total));
+	if (!out)
+		return nullptr;
+	KernelHeader nh = h;
+	nh.kernelHeapSize = heapSize;
+	nh.kernelUnpaddedSize = static_cast<uint32_t>(g12.size());
+	uint8_t *w = out;
+	memcpy(w, &nh, sizeof(nh));
+	w += sizeof(nh);
+	memcpy(w, orig + sizeof(h), h.nameSize);
+	w += h.nameSize;
+	memcpy(w, g12.data(), g12.size());
+	w += heapSize;
+	memcpy(w, heap + h.kernelHeapSize, rest + h.patchListSize);
+	os_log(gLog, "ngmtl: %{public}.*s: gen11 %u -> gen12 %zu bytes", static_cast<int>(h.nameSize), name, h.kernelUnpaddedSize,
+	       g12.size());
+	if (const char *dir = getenv("NGMTL_DUMP")) {
+		char path[1024];
+		const uint64_t key = fnv1a(heap, h.kernelUnpaddedSize);
+		snprintf(path, sizeof(path), "%s/%016llx.g11.krn", dir, static_cast<unsigned long long>(key));
+		if (FILE *f = fopen(path, "wb")) {
+			fwrite(heap, 1, h.kernelUnpaddedSize, f);
+			fclose(f);
+		}
+		snprintf(path, sizeof(path), "%s/%016llx.g12.krn", dir, static_cast<unsigned long long>(key));
+		if (FILE *f = fopen(path, "wb")) {
+			fwrite(g12.data(), 1, g12.size(), f);
+			fclose(f);
+		}
+	}
+	return out;
+}
+
+} // namespace
+
+extern "C" {
+uint64_t ngDecodeResume;
+uint64_t ngOrigDecodeKernelBinary(const void *, void *, void *, void *);
+}
+
+// The 13 replaced prologue bytes, then back into Apple's function.
+__asm__(".text\n"
+        ".globl _ngOrigDecodeKernelBinary\n"
+        "_ngOrigDecodeKernelBinary:\n"
+        "  pushq %rbp\n"
+        "  movq %rsp, %rbp\n"
+        "  pushq %r15\n"
+        "  pushq %r14\n"
+        "  pushq %r13\n"
+        "  pushq %r12\n"
+        "  pushq %rbx\n"
+        "  jmpq *_ngDecodeResume(%rip)\n");
+
+extern "C" uint64_t ngDecodeKernelBinary(const void *header, void *device, void *info, void *stats) {
+	const auto *orig = static_cast<const uint8_t *>(header);
+	KernelHeader h;
+	memcpy(&h, orig, sizeof(h));
+	const size_t total = sizeof(h) + h.nameSize + h.kernelHeapSize + h.generalStateHeapSize + h.dynamicStateHeapSize +
+	                     h.surfaceStateHeapSize + h.patchListSize;
+	const uint64_t key = fnv1a(orig, total);
+	pthread_mutex_lock(&gLock);
+	auto it = gCache.find(key);
+	uint8_t *use;
+	if (it != gCache.end()) {
+		use = it->second.binary;
+	} else {
+		use = translate(orig);
+		gCache[key] = {use};
+	}
+	pthread_mutex_unlock(&gLock);
+	return ngOrigDecodeKernelBinary(use ? use : header, device, info, stats);
+}
+
+// Graphics shaders: ShaderInfo::initialize (vtable slot 0) points the object
+// at the compiler output's kernel programs; replace them with translations.
+namespace {
+
+// Unslid addresses in the 25G332 driver (UUID 298157D9-63D0-37A4-8ED0-985F44C0B242).
+constexpr uint64_t kDecodeKernelBinary = 0x7ffb0c99d319;
+constexpr uint64_t kUpdateBlitKernels = 0x7ffb0c9ff522;
+struct ShaderClass {
+	const char *name;
+	uint64_t vtable, initialize;
+	bool pixel;
+};
+const ShaderClass kShaderClasses[] = {
+	{"vertex", 0x7ffb418971c8, 0x7ffb0c9b0be4, false},
+	{"pixel", 0x7ffb41897170, 0x7ffb0c9b0cd4, true},
+	{"hull", 0x7ffb41897210, 0x7ffb0c95724c, false},
+	{"domain", 0x7ffb41897258, 0x7ffb0c9b0e80, false},
+};
+using Initialize = uint64_t (*)(void *, void *);
+Initialize gOrigInit[4];
+
+std::unordered_map<uint64_t, std::vector<uint8_t> *> gPrograms;
+
+// Translated program for a Gen11 program, or nullptr to keep the original.
+const std::vector<uint8_t> *translateProgram(const uint8_t *program, uint32_t size, const char *kind) {
+	if (!program || !size)
+		return nullptr;
+	const uint64_t key = fnv1a(program, size);
+	pthread_mutex_lock(&gLock);
+	auto it = gPrograms.find(key);
+	if (it != gPrograms.end()) {
+		auto *r = it->second;
+		pthread_mutex_unlock(&gLock);
+		return r;
+	}
+	auto *g12 = new std::vector<uint8_t>;
+	std::string err;
+	if (!ngTranslateGen11(program, size, *g12, err)) {
+		os_log_error(gLog, "ngmtl: %{public}s shader (%u bytes) translation failed: %{public}s", kind, size, err.c_str());
+		// Keep failures for offline translator work when /var/tmp/ngmtl exists.
+		char path[1024];
+		snprintf(path, sizeof(path), "/var/tmp/ngmtl/fail-%s-%016llx.g11.krn", kind, static_cast<unsigned long long>(key));
+		if (FILE *f = fopen(path, "wbx")) {
+			fwrite(program, 1, size, f);
+			fclose(f);
+		}
+		delete g12;
+		g12 = nullptr;
+	} else {
+		// The driver may copy a program with a length other than the size
+		// field (WindowServer crashed in writePSState's memmove reading past
+		// a translation that ended at a page boundary): keep readable slack.
+		g12->reserve(std::max<size_t>(size, g12->size()) * 2 + 4096);
+		os_log(gLog, "ngmtl: %{public}s shader gen11 %u -> gen12 %zu bytes", kind, size, g12->size());
+		if (const char *dir = getenv("NGMTL_DUMP")) {
+			char path[1024];
+			snprintf(path, sizeof(path), "%s/%s-%016llx.g11.krn", dir, kind, static_cast<unsigned long long>(key));
+			if (FILE *f = fopen(path, "wb")) {
+				fwrite(program, 1, size, f);
+				fclose(f);
+			}
+			snprintf(path, sizeof(path), "%s/%s-%016llx.g12.krn", dir, kind, static_cast<unsigned long long>(key));
+			if (FILE *f = fopen(path, "wb")) {
+				fwrite(g12->data(), 1, g12->size(), f);
+				fclose(f);
+			}
+		}
+	}
+	gPrograms[key] = g12;
+	pthread_mutex_unlock(&gLock);
+	return g12;
+}
+
+template <int I>
+uint64_t shaderInit(void *self, void *wa) {
+	const uint64_t r = gOrigInit[I](self, wa);
+	auto *o = static_cast<uint8_t *>(self);
+	if (kShaderClasses[I].pixel) {
+		for (int simd = 0; simd < 3; simd++) {
+			auto **program = reinterpret_cast<const uint8_t **>(o + 0xc8 + simd * 8);
+			auto *size = reinterpret_cast<uint32_t *>(o + 0xe0 + simd * 4);
+			if (const auto *g12 = translateProgram(*program, *size, "pixel")) {
+				*program = g12->data();
+				*size = static_cast<uint32_t>(g12->size());
+			}
+		}
+	} else {
+		auto **program = reinterpret_cast<const uint8_t **>(o + 0x78);
+		auto *size = reinterpret_cast<uint32_t *>(o + 0x80);
+		if (const auto *g12 = translateProgram(*program, *size, kShaderClasses[I].name)) {
+			*program = g12->data();
+			*size = static_cast<uint32_t>(g12->size());
+		}
+	}
+	return r;
+}
+const Initialize kShaderInit[4] = {shaderInit<0>, shaderInit<1>, shaderInit<2>, shaderInit<3>};
+
+// Built-in raw Gen11 kernels copied with fixed sizes: IGRenderClearEncoder::
+// writePSState (IGClear3DKernel_rt{1..8}_simd{8,16}) and IGAccelBlitCommand
+// Encoder::updateBlitKernels (IGBLL::IGBlit3DKernel_*, fixed heap slots).
+// They are rewritten in place (zero padded); a few only fit without the
+// compiler's dbg0 clear.
+const struct {
+	uint64_t address;
+	uint32_t size;
+} kBuiltinKernels[] = {
+	{0x7ffb0ce8b6a0, 320}, {0x7ffb0ce8b7e0, 256}, {0x7ffb0ce8b8e0, 256}, {0x7ffb0ce8b9e0, 512},
+	{0x7ffb0ce8bbe0, 512}, {0x7ffb0ce8bde0, 704}, {0x7ffb0ce8c0a0, 704}, {0x7ffb0ce8c360, 128},
+	{0x7ffb0ce8c3e0, 128}, {0x7ffb0ce8c460, 256}, {0x7ffb0ce8c560, 384}, {0x7ffb0ce8c6e0, 384},
+	{0x7ffb0ce8c860, 448}, {0x7ffb0ce8ca20, 448}, {0x7ffb0ce8cbe0, 640}, {0x7ffb0ce8ce60, 640},
+	// IGBlit3DKernel_*
+	{0x7ffb0cfdfc10, 448}, {0x7ffb0cfdfdd0, 192}, {0x7ffb0cfdfe90, 448}, {0x7ffb0cfe0050, 448}, {0x7ffb0cfe0210, 448},
+	{0x7ffb0cfe03d0, 320}, {0x7ffb0cfe0510, 640}, {0x7ffb0cfe0790, 1024}, {0x7ffb0cfe0b90, 256}, {0x7ffb0cfe0c90, 256},
+	{0x7ffb0cfe0d90, 256}, {0x7ffb0cfe0e90, 256}, {0x7ffb0cfe0f90, 256}, {0x7ffb0cfe1090, 320}, {0x7ffb0cfe11d0, 320},
+	{0x7ffb0cfe1310, 384}, {0x7ffb0cfe5470, 256}, {0x7ffb0cfe5570, 448}, {0x7ffb0cfe5730, 384}, {0x7ffb0cfe58b0, 384},
+	{0x7ffb0cfe5a30, 256}, {0x7ffb0cfe5b30, 256}, {0x7ffb0cfe5c30, 256}, {0x7ffb0cfe5d30, 320}, {0x7ffb0cfe5e70, 640},
+	{0x7ffb0cfe60f0, 256}, {0x7ffb0cfe61f0, 448}, {0x7ffb0cfe63b0, 1856}, {0x7ffb0cfe6af0, 320}, {0x7ffb0cfe6c30, 384},
+	{0x7ffb0cfe6db0, 448}, {0x7ffb0cfe6f70, 512}, {0x7ffb0cfe7170, 320}, {0x7ffb0cfe72b0, 320}, {0x7ffb0cfe73f0, 320},
+	{0x7ffb0cfe7530, 320},
+};
+
+void translateBuiltins(uint64_t slide) {
+	unsigned done = 0;
+	for (const auto &k : kBuiltinKernels) {
+		auto *p = reinterpret_cast<uint8_t *>(k.address + slide);
+		std::vector<uint8_t> g12;
+		std::string err;
+		std::string text;
+		bool ok = ngTranslateGen11(p, k.size, g12, err, &text);
+		if (ok && g12.size() > k.size)
+			ok = ngTranslateGen11(p, k.size, g12, err, &text, true);
+		if (!ok || g12.size() > k.size) {
+			if (const char *dir = getenv("NGMTL_DUMP")) {
+				char path[1024];
+				snprintf(path, sizeof(path), "%s/builtin-%llx.in", dir, k.address);
+				if (FILE *f = fopen(path, "wb")) {
+					fwrite(p, 1, k.size, f);
+					fclose(f);
+				}
+				snprintf(path, sizeof(path), "%s/builtin-%llx.asm", dir, k.address);
+				if (FILE *f = fopen(path, "w")) {
+					fputs(text.c_str(), f);
+					fclose(f);
+				}
+			}
+			os_log_error(gLog, "ngmtl: built-in kernel %#llx: %{public}s", k.address, err.empty() ? "too big" : err.c_str());
+			continue;
+		}
+		const mach_vm_address_t first = reinterpret_cast<mach_vm_address_t>(p) & ~0xFFFULL;
+		const mach_vm_size_t span = ((reinterpret_cast<mach_vm_address_t>(p) + k.size + 0xFFF) & ~0xFFFULL) - first;
+		vm_region_basic_info_data_64_t info {};
+		if (mach_vm_protect(mach_task_self(), first, span, 0, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY)) {
+			os_log_error(gLog, "ngmtl: built-in kernel %#llx not writable", k.address);
+			continue;
+		}
+		(void)info;
+		memcpy(p, g12.data(), g12.size());
+		memset(p + g12.size(), 0, k.size - g12.size());
+		mach_vm_protect(mach_task_self(), first, span, 0, VM_PROT_READ);
+		done++;
+	}
+	os_log(gLog, "ngmtl: %u/%zu built-in kernels translated", done, sizeof(kBuiltinKernels) / sizeof(kBuiltinKernels[0]));
+}
+
+// The 3D init state flag (bit 0 of the context's encoder flags) is cleared
+// once render/blit encoders wrote the one-time 3D state (URB/push constant
+// allocation, drawing rectangle, GS, WM_HZ_OP, VF statistics, ...):
+// IGAccelRenderCommandEncoder::initialize and ::pauseEncoding,
+// IGAccelBlitCommandEncoder::preparePipeline. On the Gen12 VF later
+// submissions then lose their first draw (primitives dropped). Keep the flag
+// set so every encoder writes it (andw $-2,(%rax) -> 4-byte NOP).
+constexpr uint64_t kClearInitFlag[] {0x7ffb0c9ba065, 0x7ffb0c9c7bf5, 0x7ffb0ca00d8f};
+void keepRenderInitState(uint64_t slide) {
+	if (getenv("NGMTL_NOINIT"))
+		return;
+	static const uint8_t kAnd[4] {0x66, 0x83, 0x20, 0xfe}, kNop[4] {0x0f, 0x1f, 0x40, 0x00};
+	for (auto address : kClearInitFlag) {
+		auto *at = reinterpret_cast<uint8_t *>(address + slide);
+		if (memcmp(at, kAnd, sizeof(kAnd))) {
+			os_log_error(gLog, "ngmtl: init flag clear at %llx changed; 3D init state written once", address);
+			continue;
+		}
+		const mach_vm_address_t page = reinterpret_cast<mach_vm_address_t>(at) & ~0xFFFULL;
+		if (mach_vm_protect(mach_task_self(), page, 0x2000, 0, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY)) {
+			os_log_error(gLog, "ngmtl: cannot make %llx writable", address);
+			continue;
+		}
+		memcpy(at, kNop, sizeof(kNop));
+		mach_vm_protect(mach_task_self(), page, 0x2000, 0, VM_PROT_READ | VM_PROT_EXECUTE);
+	}
+}
+
+void hookShaderInfo(uint64_t slide) {
+	for (int i = 0; i < 4; i++) {
+		auto *slot = reinterpret_cast<uint64_t *>(kShaderClasses[i].vtable + slide + 0x10);
+		if (*slot != kShaderClasses[i].initialize + slide) {
+			os_log_error(gLog, "ngmtl: %{public}s ShaderInfo vtable differs; graphics shaders stay Gen11", kShaderClasses[i].name);
+			continue;
+		}
+		const mach_vm_address_t page = reinterpret_cast<mach_vm_address_t>(slot) & ~0xFFFULL;
+		if (mach_vm_protect(mach_task_self(), page, 0x1000, 0, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY)) {
+			os_log_error(gLog, "ngmtl: cannot make the %{public}s ShaderInfo vtable writable", kShaderClasses[i].name);
+			continue;
+		}
+		gOrigInit[i] = reinterpret_cast<Initialize>(*slot);
+		*slot = reinterpret_cast<uint64_t>(kShaderInit[i]);
+		mach_vm_protect(mach_task_self(), page, 0x1000, 0, VM_PROT_READ);
+	}
+	os_log(gLog, "ngmtl: ShaderInfo initializers hooked");
+}
+
+} // namespace
+
+uint64_t gSlide;
+namespace {
+void translateBuiltins(uint64_t slide);
+// IGA's tables are C++ globals, initialized only after this bundle's
+// constructor: translate the built-in kernels on first use instead.
+void ensureBuiltins() {
+	static dispatch_once_t once;
+	dispatch_once(&once, ^{
+		if (gSlide)
+			translateBuiltins(gSlide);
+	});
+}
+}
+
+// IGAccelBlitCommandEncoder::updateBlitKernels copies the IGBlit3DKernel_*
+// arrays into the kernel heap, possibly before parsePropertyListFile.
+extern "C" {
+uint64_t ngBlitResume;
+void ngOrigUpdateBlitKernels(void *);
+}
+__asm__(".text\n"
+        ".globl _ngOrigUpdateBlitKernels\n"
+        "_ngOrigUpdateBlitKernels:\n"
+        "  pushq %rbp\n"
+        "  movq %rsp, %rbp\n"
+        "  pushq %r15\n"
+        "  pushq %r14\n"
+        "  pushq %r13\n"
+        "  pushq %r12\n"
+        "  pushq %rbx\n"
+        "  jmpq *_ngBlitResume(%rip)\n");
+extern "C" void ngUpdateBlitKernels(void *encoder) {
+	ensureBuiltins();
+	ngOrigUpdateBlitKernels(encoder);
+}
+
+// Gen12 compression (CCS) needs the AUX translation table, which this
+// driver never programs; HiZ formats differ too. The driver's own debug
+// switches turn both off: force them after it parses its property list.
+namespace {
+IMP gOrigParsePlist;
+
+void setDeviceSwitch(id device, const char *name) {
+	Ivar ivar = class_getInstanceVariable(object_getClass(device), name);
+	if (ivar)
+		*(reinterpret_cast<uint8_t *>((__bridge void *)device) + ivar_getOffset(ivar)) = 1;
+	else
+		os_log_error(gLog, "ngmtl: no %{public}s switch", name);
+}
+
+void ngParsePlist(id self, SEL sel) {
+	reinterpret_cast<void (*)(id, SEL)>(gOrigParsePlist)(self, sel);
+	ensureBuiltins();
+	setDeviceSwitch(self, "bRenderCmpDisable");
+	setDeviceSwitch(self, "bHizDisable");
+}
+
+void hookDeviceSwitches() {
+	Class cls = objc_getClass("MTLIGAccelDevice");
+	Method m = cls ? class_getInstanceMethod(cls, sel_registerName("parsePropertyListFile")) : nullptr;
+	if (!m) {
+		os_log_error(gLog, "ngmtl: -[MTLIGAccelDevice parsePropertyListFile] missing; compression stays on");
+		return;
+	}
+	gOrigParsePlist = method_setImplementation(m, reinterpret_cast<IMP>(ngParsePlist));
+	os_log(gLog, "ngmtl: render compression and HiZ forced off");
+}
+
+// Apple's ICL driver leaves Surface Pitch 0 (field 0x3FFFF = 256 KiB rows) in
+// the surface states of WindowServer's display surfaces; every copy out of
+// them (ScreenCaptureKit, Looking Glass) samples garbage, and render writes
+// run past the surface. Patch the texture's cached states (which the driver
+// copies into binding tables and the bindless heap) with the resource pitch.
+// MTLIGAccelTexture: m_Info at 576 -> hwSurfaceState 584, hwSurfaceStateTarget
+// 648, resInfo.pitch 864 (checked against Apple's ivar layout at load).
+constexpr size_t kInfoOffset = 576, kStateOffset = 584, kTargetOffset = 648, kResPitchOffset = 864;
+IMP gOrigInitHWState, gOrigGenTarget;
+
+void fixStatePitch(id self, size_t offset, const char *which) {
+	auto *o = reinterpret_cast<uint8_t *>((__bridge void *)self);
+	auto *ss = reinterpret_cast<uint32_t *>(o + offset);
+	if ((ss[3] & 0x3FFFF) != 0x3FFFF || (ss[0] >> 29) != 1)
+		return;
+	const uint32_t fmt = (ss[0] >> 18) & 0x1FF;
+	const uint32_t bpp = fmt < 0x80 ? 16 : fmt < 0xC0 ? 8 : fmt < 0x100 ? 4 : fmt < 0x140 ? 2 : 1;
+	const uint32_t res = *reinterpret_cast<const uint32_t *>(o + kResPitchOffset);
+	const uint32_t width = (ss[2] & 0x3FFF) + 1;
+	const uint32_t pitch = res && res >= width * bpp && res < 0x40000 ? res : (width * bpp + 127) & ~127U;
+	ss[3] = (ss[3] & ~0x3FFFFU) | (pitch - 1);
+	static int logs = 0;
+	if (logs++ < 8)
+		os_log(gLog, "ngmtl: %{public}s pitch 0 -> %u (w %u fmt %x tile %u res %u)", which, pitch, width, fmt, (ss[0] >> 12) & 3, res);
+}
+
+void ngInitHWState(id self, SEL sel, id arg) {
+	reinterpret_cast<void (*)(id, SEL, id)>(gOrigInitHWState)(self, sel, arg);
+	fixStatePitch(self, kStateOffset, "state");
+	fixStatePitch(self, kTargetOffset, "target");
+}
+
+void ngGenTarget(id self, SEL sel) {
+	reinterpret_cast<void (*)(id, SEL)>(gOrigGenTarget)(self, sel);
+	fixStatePitch(self, kTargetOffset, "target");
+}
+
+void hookSurfaceStates() {
+	Class cls = objc_getClass("MTLIGAccelTexture");
+	Ivar info = cls ? class_getInstanceVariable(cls, "m_Info") : nullptr;
+	if (!info || ivar_getOffset(info) != kInfoOffset) {
+		os_log_error(gLog, "ngmtl: MTLIGAccelTexture layout changed; display surface pitch left alone");
+		return;
+	}
+	Method a = class_getInstanceMethod(cls, sel_registerName("initializeHWSurfaceState:"));
+	Method b = class_getInstanceMethod(cls, sel_registerName("generateSurfaceStateTarget"));
+	if (a)
+		gOrigInitHWState = method_setImplementation(a, reinterpret_cast<IMP>(ngInitHWState));
+	if (b)
+		gOrigGenTarget = method_setImplementation(b, reinterpret_cast<IMP>(ngGenTarget));
+	os_log(gLog, "ngmtl: surface state pitch hooks %d %d", a != nullptr, b != nullptr);
+}
+} // namespace
+
+__attribute__((constructor)) static void ngmtlInit() {
+	gLog = os_log_create("com.ngreen.iclmtl", "ngmtl");
+	void *apple = dlopen(kAppleDriver, RTLD_NOW | RTLD_GLOBAL);
+	if (!apple) {
+		os_log_error(gLog, "ngmtl: cannot load Apple's driver: %{public}s", dlerror());
+		return;
+	}
+	hookDeviceSwitches();
+	hookSurfaceStates();
+	auto *target = static_cast<uint8_t *>(dlsym(apple, kDecodeSymbol));
+	if (!target || memcmp(target, kPrologue, sizeof(kPrologue))) {
+		os_log_error(gLog, "ngmtl: decodeKernelBinary missing or changed; kernels stay Gen11");
+		return;
+	}
+	ngDecodeResume = reinterpret_cast<uint64_t>(target + sizeof(kPrologue));
+	uint8_t jump[13] = {0x48, 0xB8}; // movabs rax, hook; jmp rax; nop
+	const uint64_t hook = reinterpret_cast<uint64_t>(&ngDecodeKernelBinary);
+	memcpy(jump + 2, &hook, 8);
+	jump[10] = 0xFF;
+	jump[11] = 0xE0;
+	jump[12] = 0x90;
+	const mach_vm_address_t page = reinterpret_cast<mach_vm_address_t>(target) & ~0xFFFULL;
+	if (mach_vm_protect(mach_task_self(), page, 0x2000, 0, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY)) {
+		os_log_error(gLog, "ngmtl: cannot make decodeKernelBinary writable");
+		return;
+	}
+	memcpy(target, jump, sizeof(jump));
+	mach_vm_protect(mach_task_self(), page, 0x2000, 0, VM_PROT_READ | VM_PROT_EXECUTE);
+	os_log(gLog, "ngmtl: decodeKernelBinary hooked; Gen11 kernels are translated for Gen12");
+	hookShaderInfo(reinterpret_cast<uint64_t>(target) - kDecodeKernelBinary);
+	gSlide = reinterpret_cast<uint64_t>(target) - kDecodeKernelBinary;
+	// Same 13-byte prologue: route updateBlitKernels through ngUpdateBlitKernels.
+	auto *blit = reinterpret_cast<uint8_t *>(kUpdateBlitKernels + gSlide);
+	if (memcmp(blit, kPrologue, sizeof(kPrologue))) {
+		os_log_error(gLog, "ngmtl: updateBlitKernels changed; blit kernels translated late");
+		return;
+	}
+	ngBlitResume = reinterpret_cast<uint64_t>(blit + sizeof(kPrologue));
+	const uint64_t blitHook = reinterpret_cast<uint64_t>(&ngUpdateBlitKernels);
+	memcpy(jump + 2, &blitHook, 8);
+	const mach_vm_address_t blitPage = reinterpret_cast<mach_vm_address_t>(blit) & ~0xFFFULL;
+	if (mach_vm_protect(mach_task_self(), blitPage, 0x2000, 0, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY)) {
+		os_log_error(gLog, "ngmtl: cannot make updateBlitKernels writable");
+		return;
+	}
+	memcpy(blit, jump, sizeof(jump));
+	mach_vm_protect(mach_task_self(), blitPage, 0x2000, 0, VM_PROT_READ | VM_PROT_EXECUTE);
+	keepRenderInitState(gSlide);
+}

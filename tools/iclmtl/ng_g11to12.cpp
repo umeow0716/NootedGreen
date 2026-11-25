@@ -1,0 +1,515 @@
+// Gen11 -> Gen12LP kernel ISA translation (C++ port of build/claude/icl-mig/cc/g11to12.py).
+// Disassembles with IGA for Gen11, rewrites the text (send forms, removed
+// instruction options, Gen12LP-missing math functions) and reassembles for
+// Gen12p1 with automatic software scoreboard dependencies.
+#include "ng_g11to12.hpp"
+#include "iga.h"
+#include <regex>
+#include <set>
+#include <map>
+#include <sstream>
+#include <algorithm>
+#include <cstdlib>
+#include <cstring>
+
+namespace {
+
+const char *sfidName(unsigned v) {
+	switch (v) {
+	case 0x0: return "null";
+	case 0x2: return "smpl";
+	case 0x3: return "gtwy";
+	case 0x4: return "dc2";
+	case 0x5: return "rc";
+	case 0x6: return "urb";
+	case 0x7: return "ts";
+	case 0x8: return "vme";
+	case 0x9: return "dcro";
+	case 0xA: return "dc0";
+	case 0xB: return "pixi";
+	case 0xC: return "dc1";
+	case 0xD: return "cre";
+	default: return nullptr;
+	}
+}
+
+struct Fail {
+	std::string why;
+};
+
+const std::regex &kSendRe() {
+	static const std::regex r(R"(^(\s*(?:\([^)]*\)\s*)?)(sendsc|sends|sendc|send)\s+(\([^)]*\))\s+(.*?)\s*(\{[^}]*\})?\s*(?://.*)?$)");
+	return r;
+}
+const std::regex &kRegRe() {
+	static const std::regex r(R"(^(null|r\d+)(?::\w+)?$)");
+	return r;
+}
+const std::regex &kMath2Re() {
+	static const std::regex r(R"(^(\s*(?:\([^)]*\)\s*)?)math\.(pow|fdiv)\s+\((\d+)\|(M\d+)\)\s+(\S+)\s+(\S+)\s+(\S+)\s*(\{[^}]*\})?\s*$)");
+	return r;
+}
+const std::regex &kImmMathRe() {
+	static const std::regex r(R"(^(\s*(?:\([^)]*\)\s*)?)(math\.\w+)\s+(\([^)]*\))\s+(.*?)\s+(-?[0-9.e+-]+:(?:f|d|ud|w|uw))\s*(\{[^}]*\})?\s*$)");
+	return r;
+}
+
+std::vector<std::string> split(const std::string &s) {
+	std::istringstream in(s);
+	std::vector<std::string> v;
+	for (std::string t; in >> t;)
+		v.push_back(t);
+	return v;
+}
+
+std::string trimRight(std::string s) {
+	while (!s.empty() && isspace(static_cast<unsigned char>(s.back())))
+		s.pop_back();
+	return s;
+}
+
+unsigned long parseNum(const std::string &s) {
+	size_t used = 0;
+	unsigned long v = 0;
+	try {
+		v = std::stoul(s, &used, 0);
+	} catch (...) {
+		throw Fail {"not a number: " + s};
+	}
+	if (used != s.size())
+		throw Fail {"not a number: " + s};
+	return v;
+}
+
+std::string regOf(const std::string &t) {
+	std::smatch m;
+	if (!std::regex_match(t, m, kRegRe()))
+		throw Fail {"unexpected send operand " + t};
+	return m[1];
+}
+
+std::string fixOpts(const std::string &opts) {
+	if (opts.empty())
+		return "";
+	std::string body = opts.substr(1, opts.size() - 2), out;
+	std::stringstream ss(body);
+	for (std::string o; std::getline(ss, o, ',');) {
+		o.erase(0, o.find_first_not_of(" \t"));
+		o = trimRight(o);
+		if (o.empty() || o == "Switch" || o == "Compacted" || o == "NoPreempt")
+			continue;
+		out += (out.empty() ? "" : ",") + o;
+	}
+	return out.empty() ? "" : " {" + out + "}";
+}
+
+struct Ctx;
+long a0Value(Ctx &ctx, int sub);
+
+std::string convSend(const std::smatch &m, Ctx &ctx) {
+	const std::string op = m[2];
+	auto toks = split(m[4]);
+	std::string dst, src0, src1 = "null", exd, desc;
+	if (op == "send" || op == "sendc") {
+		if (toks.size() != 4)
+			throw Fail {"send operand count"};
+		dst = toks[0], src0 = toks[1], exd = toks[2], desc = toks[3];
+	} else {
+		if (toks.size() != 5)
+			throw Fail {"sends operand count"};
+		dst = toks[0], src0 = toks[1], src1 = toks[2], exd = toks[3], desc = toks[4];
+	}
+	static const std::regex a0Reg(R"(^a0\.(\d+)(?::\w+)?$)");
+	std::smatch am;
+	char buf[32];
+	unsigned long ex;
+	if (std::regex_match(exd, am, a0Reg)) {
+		// Indirect extended descriptor: Gen12 takes the SFID from the
+		// instruction, so it must be known from the a0 write before the send.
+		const long v = a0Value(ctx, std::stoi(am[1]));
+		if (v < 0)
+			throw Fail {"indirect send with unknown " + exd};
+		ex = static_cast<unsigned long>(v);
+		snprintf(buf, sizeof(buf), "a0.%s", am[1].str().c_str());
+	} else {
+		ex = parseNum(exd);
+		snprintf(buf, sizeof(buf), "0x%lX", ex & ~0x2FUL); // [3:0] SFID, [5] legacy EOT
+	}
+	if (!std::regex_match(desc, a0Reg))
+		parseNum(desc);
+	const char *sfid = sfidName(ex & 0xF);
+	if (!sfid)
+		throw Fail {"unknown SFID"};
+	const std::string base = (op == "sendc" || op == "sendsc") ? "sendc" : "send";
+	return std::string(m[1]) + base + "." + sfid + " " + std::string(m[3]) + " " + regOf(dst) + " " + regOf(src0) + " " +
+	       regOf(src1) + " " + buf + " " + desc + fixOpts(m[5]);
+}
+
+std::string stripComment(const std::string &l) {
+	auto p = l.find("//");
+	return p == std::string::npos ? l : l.substr(0, p);
+}
+
+int typeSize(const std::string &t) {
+	if (t == "b" || t == "ub")
+		return 1;
+	if (t == "w" || t == "uw" || t == "hf")
+		return 2;
+	if (t == "q" || t == "uq" || t == "df")
+		return 8;
+	return 4;
+}
+
+// Registers [first, last] an operand touches, from its region and the exec
+// size. Unparsable regions fall back to four registers.
+struct Span {
+	int first = -1, last = -1;
+	bool full = false; // whole registers written (for destinations)
+};
+
+Span operandSpan(const std::string &op, int exec, bool dst) {
+	static const std::regex re(R"(^(?:\([^)]*\))?-?(?:\([^)]*\))?r(\d+)(?:\.(\d+))?(?:<([\d;,]+)>)?(?::(\w+))?$)");
+	std::smatch m;
+	Span s;
+	if (!std::regex_match(op, m, re))
+		return s;
+	const int r = std::stoi(m[1]), sub = m[2].matched ? std::stoi(m[2]) : 0;
+	const int ts = m[4].matched ? typeSize(m[4]) : 4;
+	std::vector<int> rg;
+	if (m[3].matched) {
+		std::stringstream ss(m[3]);
+		for (std::string t; std::getline(ss, t, (m[3].str().find(';') != std::string::npos && rg.empty()) ? ';' : ',');)
+			rg.push_back(std::stoi(t));
+	}
+	long bytes;
+	if (dst) {
+		const int hs = rg.empty() ? 1 : rg[0];
+		bytes = static_cast<long>(sub) * ts + static_cast<long>(exec - 1) * hs * ts + ts;
+		s.full = sub == 0 && hs == 1 && (static_cast<long>(exec) * ts) % 32 == 0;
+	} else if (rg.size() == 3) { // <V;W,H>
+		const int v = rg[0], w = std::max(rg[1], 1), h = rg[2];
+		bytes = static_cast<long>(sub) * ts + static_cast<long>(exec / w - 1) * v * ts + static_cast<long>(w - 1) * h * ts + ts;
+		if (exec < w)
+			bytes = static_cast<long>(sub) * ts + static_cast<long>(exec - 1) * h * ts + ts;
+	} else if (rg.size() == 2) { // ternary <V;H>
+		bytes = static_cast<long>(sub) * ts + static_cast<long>(exec - 1) * std::max(rg[0], rg[1]) * ts + ts;
+	} else if (rg.size() == 1) { // ternary <H>
+		bytes = static_cast<long>(sub) * ts + static_cast<long>(exec - 1) * rg[0] * ts + ts;
+	} else {
+		bytes = 4L * 32;
+	}
+	s.first = r;
+	s.last = r + static_cast<int>(std::max(bytes - 1, 0L) / 32);
+	return s;
+}
+
+// GRF live intervals in instruction order: [lo, hi] per register. A register
+// whose first touch is not an unpredicated full write is live from entry.
+// Intervals crossing a backward branch are stretched over the whole loop.
+struct Liveness {
+	int lo[128], hi[128];
+	Liveness(const std::vector<std::string> &lines) {
+		std::fill(lo, lo + 128, -1);
+		std::fill(hi, hi + 128, -1);
+		static const std::regex instr(R"(^\s*(\([^)]*\)\s*)?([a-z][\w.]*)\s+\((\d+)\|M\d+\)\s*(?:\([a-z]+\)f\d\.\d\s+)?(.*?)\s*(\{[^}]*\})?\s*$)");
+		static const std::regex labelDef(R"(^\s*(L\d+):\s*$)");
+		static const std::regex labelUse(R"(\b(L\d+)\b)");
+		std::map<std::string, int> labels;
+		for (size_t i = 0; i < lines.size(); i++) {
+			std::smatch m;
+			if (std::regex_match(lines[i], m, labelDef))
+				labels[m[1]] = static_cast<int>(i);
+		}
+		auto touch = [&](int r0, int r1, int i, bool kill) {
+			for (int r = std::max(r0, 0); r <= r1 && r < 128; r++) {
+				if (lo[r] < 0)
+					lo[r] = kill ? i : 0;
+				hi[r] = i;
+			}
+		};
+		std::vector<std::pair<int, int>> loops;
+		for (size_t idx = 0; idx < lines.size(); idx++) {
+			const int i = static_cast<int>(idx);
+			const std::string l = stripComment(lines[idx]);
+			std::smatch m;
+			if (std::regex_match(l, m, kSendRe())) {
+				auto toks = split(m[4]);
+				if (toks.size() < 4)
+					continue;
+				const int exec = std::stoi(m[3].str().substr(1));
+				unsigned long desc = 0, exd = 0;
+				bool known = true;
+				try {
+					desc = parseNum(toks[toks.size() - 1]);
+					exd = parseNum(toks[toks.size() - 2]);
+				} catch (const Fail &) {
+					known = false;
+				}
+				const int rlen = known ? (desc >> 20) & 0x1F : 16, mlen = known ? (desc >> 25) & 0xF : 16, xlen = known ? (exd >> 6) & 0xF : 16;
+				std::vector<std::string> regs(toks.begin(), toks.end() - 2);
+				std::vector<int> spans {rlen, mlen};
+				if (regs.size() == 3)
+					spans.push_back(xlen);
+				const bool pred = m[1].str().find('(') != std::string::npos;
+				// Sources first: a register read and written by one send stays live-in.
+				for (size_t k = 1; k < regs.size() && k < spans.size(); k++) {
+					std::smatch rm;
+					if (std::regex_match(regs[k], rm, kRegRe()) && rm[1].str()[0] == 'r') {
+						const int r = std::stoi(rm[1].str().substr(1));
+						touch(r, r + std::max(spans[k], 1) - 1, i, false);
+					}
+				}
+				std::smatch rm;
+				if (!regs.empty() && std::regex_match(regs[0], rm, kRegRe()) && rm[1].str()[0] == 'r') {
+					const int r = std::stoi(rm[1].str().substr(1));
+					touch(r, r + std::max(spans[0], 1) - 1, i, !pred && exec >= 8);
+				}
+				continue;
+			}
+			std::smatch lm;
+			for (std::sregex_iterator it(l.begin(), l.end(), labelUse), end; it != end; ++it) {
+				auto t = labels.find((*it)[1]);
+				if (t != labels.end() && t->second < i && !std::regex_match(l, lm, labelDef))
+					loops.push_back({t->second, i});
+			}
+			if (!std::regex_match(l, m, instr)) {
+				// Unknown form: every rN it names is live across the whole kernel.
+				static const std::regex grf(R"(\br(\d+)\b)");
+				for (std::sregex_iterator it(l.begin(), l.end(), grf), end; it != end; ++it) {
+					const int r = std::stoi((*it)[1]);
+					touch(r, r + 3, 0, false);
+					touch(r, r + 3, static_cast<int>(lines.size()), false);
+				}
+				continue;
+			}
+			const int exec = std::stoi(m[3]);
+			const bool pred = m[1].matched && m[1].length();
+			auto ops = split(m[4]);
+			// Branch/label operands and non-GRF operands produce empty spans.
+			for (size_t k = 1; k < ops.size(); k++) {
+				Span sp = operandSpan(ops[k], exec, false);
+				if (sp.first < 0 && ops[k].find('r') != std::string::npos && std::regex_search(ops[k], std::regex(R"(^(?:\([^)]*\))?-?(?:\([^)]*\))?r\d)")))
+					sp.first = std::stoi(ops[k].substr(ops[k].find('r') + 1)), sp.last = sp.first + 3;
+				if (sp.first >= 0)
+					touch(sp.first, sp.last, i, false);
+			}
+			if (!ops.empty()) {
+				Span sp = operandSpan(ops[0], exec, true);
+				if (sp.first >= 0) {
+					const bool kill = sp.full && !pred && m[2].str().rfind("sel", 0) != 0;
+					if (kill)
+						touch(sp.first, sp.last, i, true);
+					else
+						touch(sp.first, sp.last, i, false);
+				} else if (ops[0].find('r') != std::string::npos && std::regex_search(ops[0], std::regex(R"(^(?:\([^)]*\))?r\d)"))) {
+					const int r = std::stoi(ops[0].substr(ops[0].find('r') + 1));
+					touch(r, r + 3, i, false);
+				}
+			}
+		}
+		for (bool changed = true; changed;) {
+			changed = false;
+			for (auto &lp : loops)
+				for (int r = 0; r < 128; r++)
+					if (lo[r] >= 0 && lo[r] <= lp.second && hi[r] >= lp.first && (lo[r] > lp.first || hi[r] < lp.second)) {
+						lo[r] = std::min(lo[r], lp.first);
+						hi[r] = std::max(hi[r], lp.second);
+						changed = true;
+					}
+		}
+	}
+	bool liveAt(int r, int i) const { return lo[r] >= 0 && lo[r] <= i && i <= hi[r]; }
+};
+
+struct Ctx {
+	Liveness live;
+	int cur = 0;
+	std::set<int> taken; // temps handed out for the current line
+	long a0[16] = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}; // last immediate per a0 subregister
+	explicit Ctx(const std::vector<std::string> &lines) : live(lines) {}
+	void line(int i) {
+		cur = i;
+		taken.clear();
+	}
+	bool usable(int r) const { return !live.liveAt(r, cur) && !taken.count(r); }
+	int tmp(int n = 1) {
+		for (int r = 1; r + n - 1 < 127; r++) {
+			bool ok = true;
+			for (int k = 0; k < n && ok; k++)
+				ok = usable(r + k);
+			if (ok) {
+				for (int k = 0; k < n; k++)
+					taken.insert(r + k);
+				return r;
+			}
+		}
+		throw Fail {"no free GRF"};
+	}
+};
+
+long a0Value(Ctx &ctx, int sub) {
+	return sub >= 0 && sub < 16 ? ctx.a0[sub] : -1;
+}
+
+int baseReg(const std::string &op) {
+	static const std::regex r(R"(\br(\d+)\.)");
+	std::smatch m;
+	return std::regex_search(op, m, r) ? std::stoi(m[1]) : -1;
+}
+
+bool overlap(const std::string &a, const std::string &b, int n) {
+	int ra = baseReg(a), rb = baseReg(b);
+	return ra >= 0 && rb >= 0 && std::abs(ra - rb) < n;
+}
+
+// Gen12LP has no math.pow / math.fdiv: pow = exp2(y*log2 x), fdiv = a*inv(b).
+std::string lowerMath2(const std::smatch &m, Ctx &ctx) {
+	const int w = std::stoi(m[3]);
+	const std::string ex = "(" + m[3].str() + "|" + m[4].str() + ")", pre = m[1];
+	const int n = std::max(1, w * 4 / 32);
+	const std::string o = m[8].matched && m[8].length() ? " " + m[8].str() : "";
+	const std::string dst = m[5], s0 = m[6], s1 = m[7], fn = m[2];
+	const std::string keep = fn == "pow" ? s1 : s0;
+	std::string treg, tsrc;
+	const auto colon = dst.rfind(':');
+	const std::string ty = colon == std::string::npos ? "f" : dst.substr(colon + 1);
+	if (overlap(dst, keep, n)) {
+		int t = ctx.tmp(n);
+		treg = "r" + std::to_string(t) + ".0<1>:" + ty;
+		tsrc = "r" + std::to_string(t) + ".0<8;8,1>:" + ty;
+	} else {
+		static const std::regex sub(R"(\.(\d+)<)");
+		std::smatch sm;
+		if (!std::regex_search(dst, sm, sub) || baseReg(dst) < 0)
+			throw Fail {"math dst form " + dst};
+		treg = dst;
+		tsrc = "r" + std::to_string(baseReg(dst)) + "." + sm[1].str() + "<8;8,1>:" + ty;
+	}
+	if (fn == "pow")
+		return pre + "math.log " + ex + " " + treg + " " + s0 + o + "\n" + pre + "mul " + ex + " " + treg + " " + tsrc + " " + s1 + o +
+		       "\n" + pre + "math.exp " + ex + " " + dst + " " + tsrc + o;
+	return pre + "math.inv " + ex + " " + treg + " " + s1 + o + "\n" + pre + "mul " + ex + " " + dst + " " + s0 + " " + tsrc + o;
+}
+
+std::string convert(const std::string &line, Ctx &ctx) {
+	static const std::regex label(R"(^\s*(L\d+:|$))");
+	static const std::regex waitN0(R"(^\s*\(W\)\s+wait\s+n0\.0.*)");
+	static const std::regex trailOpts(R"(^(.*?)(\{[^}]*\})\s*$)");
+	static const std::regex isMath2(R"(^\s*(?:\([^)]*\)\s*)?math\.(pow|fdiv)\s.*)");
+	static const std::regex numLead(R"(^-?[0-9.].*)");
+	std::string s = trimRight(line);
+	if (std::regex_match(s, label))
+		return s;
+	std::smatch m;
+	static const std::regex a0Write(R"(^\s*(?:\(W\)\s*)?mov\s+\(1\|M0\)\s+a0\.(\d+)<1>:ud\s+(0x[0-9A-Fa-f]+):ud.*)");
+	static const std::regex a0Any(R"(^\s*(?:\([^)]*\)\s*)?\w+(?:\.\w+)?\s+\([^)]*\)\s+a0\.(\d+).*)");
+	if (std::regex_match(s, m, a0Write) && std::stoi(m[1]) < 16)
+		ctx.a0[std::stoi(m[1])] = static_cast<long>(std::stoul(m[2], nullptr, 16));
+	else if (std::regex_match(s, m, a0Any) && std::stoi(m[1]) < 16)
+		ctx.a0[std::stoi(m[1])] = -1; // written some other way
+	if (std::regex_match(s, m, kSendRe()))
+		return convSend(m, ctx);
+	s = trimRight(stripComment(s));
+	if (std::regex_match(s, waitN0))
+		return "(W)     sync.bar                             null";
+	if (std::regex_match(s, m, trailOpts))
+		s = trimRight(m[1]) + fixOpts(m[2]);
+	// Ternary src regions: Gen12 has no vertical stride 2. <2;1> (width 2,
+	// row pitch 2) is contiguous, the same elements as <4;1>.
+	for (size_t p; (p = s.find("<2;1>")) != std::string::npos;)
+		s.replace(p, 5, "<4;1>");
+	if (std::regex_match(s, isMath2)) {
+		std::smatch mm;
+		if (!std::regex_match(s, mm, kMath2Re()))
+			throw Fail {"math form: " + s};
+		if (mm[2] == "fdiv" && std::regex_match(mm[7].str(), numLead)) {
+			const int t = ctx.tmp();
+			const std::string imm = mm[7], ty = imm.substr(imm.find(':') + 1);
+			const std::string treg = "r" + std::to_string(t);
+			std::string r = s;
+			r.replace(r.rfind(imm), imm.size(), treg + ".0<0;1,0>:" + ty);
+			std::smatch m2;
+			std::regex_match(r, m2, kMath2Re());
+			return "(W)     mov (1|M0)               " + treg + ".0<1>:" + ty + "    " + imm + "\n" + lowerMath2(m2, ctx);
+		}
+		return lowerMath2(mm, ctx);
+	}
+	if (std::regex_match(s, m, kImmMathRe())) {
+		const int t = ctx.tmp();
+		const std::string imm = m[5], ty = imm.substr(imm.find(':') + 1), treg = "r" + std::to_string(t);
+		return "(W)     mov (1|M0)               " + treg + ".0<1>:" + ty + "    " + imm + "\n" + m[1].str() + m[2].str() + " " + m[3].str() +
+		       " " + m[4].str() + " " + treg + ".0<0;1,0>:" + ty + (m[6].length() ? " " + m[6].str() : "");
+	}
+	return s;
+}
+
+std::string diagText(iga_context_t ctx) {
+	const iga_diagnostic_t *ds = nullptr;
+	uint32_t n = 0;
+	std::string out;
+	if (iga_context_get_errors(ctx, &ds, &n) == IGA_SUCCESS)
+		for (uint32_t i = 0; i < n; i++)
+			out += std::string(ds[i].message ? ds[i].message : "?") + "; ";
+	return out;
+}
+
+} // namespace
+
+std::string ngTranslateText(const std::string &gen11, bool dropDbg0) {
+	std::vector<std::string> lines;
+	std::stringstream ss(gen11);
+	for (std::string l; std::getline(ss, l);)
+		lines.push_back(l);
+	size_t lastEot = std::string::npos;
+	for (size_t i = 0; i < lines.size(); i++)
+		if (lines[i].find("EOT") != std::string::npos)
+			lastEot = i;
+	if (lastEot != std::string::npos)
+		lines.resize(lastEot + 1); // drop padding decoded past the final EOT
+	Ctx ctx(lines);
+	// Marker the kernel driver checks before it lets a kernel run on Gen12 (kNgMarker).
+	std::string out = "(W)     mov (8|M0)               r127.0<1>:f   r127.0<8;8,1>:f {Compacted}\n";
+	static const std::regex dbg0(R"(^\s*\(W\)\s+mov\s+\(1\|M0\)\s+dbg0\.0<1>:ud\s+0:\w+.*)");
+	for (size_t i = 0; i < lines.size(); i++) {
+		if (dropDbg0 && std::regex_match(lines[i], dbg0))
+			continue;
+		ctx.line(static_cast<int>(i));
+		out += convert(lines[i], ctx) + "\n";
+	}
+	return out;
+}
+
+bool ngTranslateGen11(const void *in, size_t inLen, std::vector<uint8_t> &out, std::string &err, std::string *gen12Text,
+                      bool dropDbg0) {
+	iga_context_t c11 = nullptr, c12 = nullptr;
+	iga_context_options_t o11 = IGA_CONTEXT_OPTIONS_INIT(IGA_GEN11), o12 = IGA_CONTEXT_OPTIONS_INIT(IGA_GEN12p1);
+	bool ok = false;
+	try {
+		if (iga_context_create(&o11, &c11) != IGA_SUCCESS || iga_context_create(&o12, &c12) != IGA_SUCCESS)
+			throw Fail {"iga context"};
+		iga_disassemble_options_t dopts = IGA_DISASSEMBLE_OPTIONS_INIT();
+		char *text = nullptr;
+		if (iga_context_disassemble(c11, &dopts, in, static_cast<uint32_t>(inLen), nullptr, nullptr, &text) != IGA_SUCCESS || !text)
+			throw Fail {"gen11 disassembly: " + diagText(c11)};
+		const std::string g12 = ngTranslateText(text, dropDbg0);
+		if (gen12Text)
+			*gen12Text = g12;
+		iga_assemble_options_t aopts = IGA_ASSEMBLE_OPTIONS_INIT();
+		aopts.encoder_opts = IGA_ENCODER_OPT_AUTO_DEPENDENCIES | IGA_ENCODER_OPT_AUTO_COMPACT;
+		void *bits = nullptr;
+		uint32_t size = 0;
+		if (iga_context_assemble(c12, &aopts, g12.c_str(), &bits, &size) != IGA_SUCCESS || !bits)
+			throw Fail {"gen12 assembly: " + diagText(c12)};
+		if (size < sizeof(kNgMarker) || memcmp(bits, kNgMarker, sizeof(kNgMarker)))
+			throw Fail {"marker not encoded as expected"};
+		out.assign(static_cast<uint8_t *>(bits), static_cast<uint8_t *>(bits) + size);
+		ok = true;
+	} catch (const Fail &f) {
+		err = f.why;
+	}
+	if (c11)
+		iga_context_release(c11);
+	if (c12)
+		iga_context_release(c12);
+	return ok;
+}

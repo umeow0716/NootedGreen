@@ -466,23 +466,6 @@ static uint64_t vfIclProcessCommandBuffer(void *queue, uint32_t a, uint32_t b) {
 // GTT (kernel contexts' stamp pages) carry no R/W bit; Gen11 ignored it but
 // Gen12 faults on the rings' post-sync writes (GuC CAT error). Always R/W.
 static mach_vm_address_t gOrgIclPpgttMap {}, gOrgIclPpgttRemap {}, gOrgIclPpgttDummy {};
-// Debug (IOP CAT): which resources report pitch 0 (the surface-state patch
-// then writes pitch field 0x3FFFF = 256 KiB rows).
-static mach_vm_address_t gOrgIclTexData {};
-static void vfIclTexData(void *resource, uint64_t *address, uint32_t *pitch) {
-	FunctionCast(vfIclTexData, gOrgIclTexData)(resource, address, pitch);
-	if (pitch && (!*pitch || *pitch >= 0x10000) && resource) {
-		static uint32_t logs = 0;
-		if (logs++ < 24) {
-			auto *r = static_cast<const uint8_t *>(resource);
-			auto u32 = [r](uint32_t o) { return *reinterpret_cast<const uint32_t *>(r + o); };
-			SYSLOG("ngreen", "ICLTEX: pitch %x res=%p type=%02x addr=%llx b0=%08x b4=%08x b8=%08x bc=%08x c0=%08x c4=%08x f8=%08x fc=%08x 194=%08x 1d4=%08x",
-			       *pitch, resource, r[0x14], address ? static_cast<unsigned long long>(*address) : 0ULL, u32(0xb0), u32(0xb4), u32(0xb8), u32(0xbc),
-			       u32(0xc0), u32(0xc4), u32(0xf8), u32(0xfc), u32(0x194), u32(0x1d4));
-		}
-	}
-}
-
 // ICL leaves PPGTT dummy (scratch) PTEs read-only; a stray GPU write there is a
 // GuC CAT. i915 keeps its scratch page writable.
 static bool vfIclPpgttDummy(void *table, const void *range, uint64_t attributes) {
@@ -2373,7 +2356,6 @@ bool TglAccel::processKext(KernelPatcher &patcher, size_t index, mach_vm_address
 				{"__ZN31IGHardwarePerProcessPageTable648mapRangeERK14IGAddressRangeyy", vfIclPpgttMap, gOrgIclPpgttMap},
 				{"__ZN31IGHardwarePerProcessPageTable6410remapRangeERK14IGAddressRangeyy", vfIclPpgttRemap, gOrgIclPpgttRemap},
 				{"__ZN31IGHardwarePerProcessPageTable6413mapRangeDummyERK14IGAddressRangey", vfIclPpgttDummy, gOrgIclPpgttDummy},
-				{"__ZN15IGAccelResource12get_tex_dataEPyPj", vfIclTexData, gOrgIclTexData},
 			};
 			PANIC_COND(!patcher.routeMultiple(index, iclRoutes, address, size), "ngreen",
 				"Cannot route ICL accelerator power/display-mode transitions");
