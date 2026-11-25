@@ -452,6 +452,19 @@ namespace {
 			while (end < len && (batch[end] == 0x791e0000 || isLri(end)) && end + iclCommandLength(batch[end]) <= len)
 				end += iclCommandLength(batch[end]);
 			const uint32_t *d = at[1] >= 0 ? &batch[at[1]] : nullptr, *st = at[2] >= 0 ? &batch[at[2]] : nullptr;
+			// A stencil buffer without writable backing (e.g. purged icon
+			// caches of iconservicesagent): Gen11 ignored the scratch PTEs' R/W
+			// bit, Gen12 faults (GuC CAT). Its contents are undefined anyway:
+			// bind no stencil buffer (this decoder's copy; the rewrite follows).
+			if (st && (st[1] >> 31) && !writable(st[2] | (static_cast<uint64_t>(st[3] & 0xFFFF) << 32))) {
+				static uint32_t logs = 0;
+				if (logs++ < 8)
+					SYSLOG("ngreen", "ICLDS: ctx=%u unbacked stencil buffer %08x%08x unbound", id, st[3] & 0xFFFF, st[2]);
+				auto *copy = const_cast<uint32_t *>(batch); // vfIclDryRun's static copy
+				copy[at[2] + 1] &= ~(1U << 31);
+				if (d)
+					copy[at[1] + 1] &= ~(1U << 27);
+			}
 			if (at[3] >= 0)
 				for (uint32_t q = 1; q < 5; q++)
 					if (batch[at[3] + q])
@@ -547,6 +560,13 @@ namespace {
 			// The rest stays zero (MI_NOOP). Edits inside [start, end) are
 			// superseded: apply() writes blocks last.
 			return block(start, out, total) ? end - k : 0;
+		}
+		// The page at va has a present, writable translation (not ICL's
+		// read-only scratch page).
+		bool writable(uint64_t va) const {
+			uint64_t chain[4] {};
+			const uint64_t leaf = vfPpgttLeaf(root, va & ~0xFFFULL, chain);
+			return leaf && (leaf & 2) && (chain[0] & 2) && (chain[1] & 2) && (!(chain[2] & 1) || (chain[2] & 0x80) || (chain[2] & 2));
 		}
 		bool rewrite(uint32_t at, uint32_t value) {
 			if (editCount >= kIclMaxEdits)
