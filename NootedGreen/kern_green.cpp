@@ -322,6 +322,17 @@ void NGreen::processPatcher(KernelPatcher &patcher) {
 
 	WIOKit::renameDevice(this->iGPU, "IGPU");
 	WIOKit::awaitPublishing(this->iGPU);
+	// AppleGVA and the ICL GL driver open the GPU by the fixed path
+	// IOService:/AppleACPIPlatformExpert/PCI0@0/AppleACPIPCI/IGPU@2; QEMU's
+	// PCI0 has no unit address, so that lookup fails ("Failed to find IGPU
+	// IOService plane", GL "HWCAPS: Failed to get the connection").
+	if (auto *bridge = this->iGPU->getParentEntry(gIOServicePlane)) {
+		auto *root = bridge->getParentEntry(gIOServicePlane);
+		if (root && !root->getLocation() && !strcmp(root->getName(), "PCI0")) {
+			root->setLocation("0");
+			SYSLOG("ngreen", "ICL: PCI0 unit address set for IGPU path lookups");
+		}
+	}
 
 	const bool physicalAccess = ngPhysicalGpuAccessAllowed();
 	const bool virtualAccess = ngVirtualGpuAccessAllowed();

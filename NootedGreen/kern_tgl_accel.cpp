@@ -2388,9 +2388,21 @@ IOReturn TglAccel::vfGetHwCaps(void *that, void *input, void *output,
 {
 	PANIC_COND(!callback || !callback->oVfGetHwCaps, "ngreen",
 		"Missing native VF hardware-capability trampoline");
+	const uint64_t requested = outputSize ? *outputSize : 0;
 	const IOReturn result = FunctionCast(
 		vfGetHwCaps, callback->oVfGetHwCaps)(
 			that, input, output, inputSize, outputSize);
+	// ICL kext: Tahoe's ICL drivers take its reply (0x80 bytes, identity
+	// 8a528086) as is. Only the TGL VA driver (ngva) asks for its 0x7c-byte
+	// layout, whose fields are the same prefix: report that size (else IOKit
+	// fails the call as an overrun) with the TGL identity it admits.
+	if (ngKext == NGKext::ICL) {
+		if (result == kIOReturnSuccess && requested == 0x7C && output && outputSize && *outputSize == 0x80) {
+			*outputSize = 0x7C;
+			static_cast<uint32_t *>(output)[2] = 0x9A408086U;
+		}
+		return result;
+	}
 	if (result != kIOReturnSuccess)
 		return result;
 
@@ -3037,6 +3049,13 @@ bool TglAccel::start(void *that, void *provider)
 		if (checkKernelArgument("-ngiclfront")) {
 			service->setProperty("MetalPluginName", "NootedGreenICLMTLDriver");
 			SYSLOG("ngreen", "ICL: MetalPluginName -> NootedGreenICLMTLDriver");
+		}
+		// Apple's ICL GL driver compiles Gen11 shaders the gate cannot run
+		// (no GL translator yet): without a GL bundle, OpenGL uses Apple's
+		// software renderer, which is correct. -ngiclgl keeps the bundle.
+		if (!checkKernelArgument("-ngiclgl")) {
+			service->removeProperty("IOGLBundleName");
+			SYSLOG("ngreen", "ICL: IOGLBundleName removed; OpenGL renders in software");
 		}
 	}
 
