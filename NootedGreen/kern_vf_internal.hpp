@@ -648,6 +648,7 @@ extern uint32_t *gVfWaitPoolCpu;
 extern uint64_t gVfWaitPoolGpu;
 bool vfIclDumpWanted();
 void vfIclProbeBatch(uint32_t id, uint64_t root, uint64_t bb);
+void vfIclNoteHungBatch(uint32_t id, uint64_t bb);
 
 bool vfKnownIdleSnapshot(mach_vm_address_t mappedBufferGetter, const uint32_t *descriptor = nullptr);
 

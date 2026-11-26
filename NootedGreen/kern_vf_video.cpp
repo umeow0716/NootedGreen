@@ -531,7 +531,12 @@ namespace {
 			if (stencil && checkKernelArgument("-ngiclnostencil"))
 				return refuse("stencil buffer enabled", at[2]), 0;
 			out[n++] = 0x78060006;
-			out[n++] = stencil ? (st[1] & 0x1FFFF) | (((d[1] >> 27) & 1) << 28) | (1U << 29) : (7U << 29);
+			// Gen11 stencil is W-tiled, its pitch field twice the row width;
+			// Gen12 stores stencil Y-tiled with the real pitch. Kept as is, the
+			// GPU wrote twice the allocation, over whatever followed it (Maps'
+			// batch buffers: hangs on 0x80808080 "commands").
+			const uint32_t stencilPitch = ((st[1] & 0x1FFFF) + 1) / 2 - 1;
+			out[n++] = stencil ? stencilPitch | (((d[1] >> 27) & 1) << 28) | (1U << 29) : (7U << 29);
 			out[n++] = stencil ? st[2] : 0;
 			out[n++] = stencil ? st[3] : 0;
 			out[n++] = stencil ? (width << 1) | (height << 17) : 0;
@@ -1128,6 +1133,39 @@ void vfIclDryRun(uint32_t id, uint64_t root, volatile uint32_t *ring, uint32_t r
 			lastReported = dropped;
 			SYSLOG("ngreen", "ICLDRY: %u user batches dropped", dropped);
 		}
+	}
+}
+
+// Debug for GuC context resets: the commands of the submission that hung
+// (reported by vfDumpResetContext), as the GPU sees them after patching.
+void vfIclNoteHungBatch(uint32_t id, uint64_t bb) {
+	static uint32_t reports = 0;
+	if (reports++ >= 3)
+		return;
+	const uint64_t root = gIclRoots[id % 256].id == id ? gIclRoots[id % 256].root : 0;
+	static uint32_t b[16384];
+	uint32_t have = 0;
+	while (root && have < 16384) {
+		const uint64_t va = bb + have * 4ULL;
+		const uint32_t n = static_cast<uint32_t>((0x1000 - (va & 0xFFF)) / 4);
+		if (have + n > 16384 || !vfPpgttRead(root, va, b + have, n))
+			break;
+		have += n;
+	}
+	uint32_t lines = 0;
+	for (uint32_t k = 0; k < have && lines < 400;) {
+		const uint32_t cl = iclCommandLength(b[k]);
+		if (!cl || k + cl > have)
+			break;
+		if (b[k]) {
+			SYSLOG("ngreen", "ICLHUNGCMD: id=%u +%05x [%u] %08x %08x %08x %08x %08x %08x %08x %08x", id, k * 4, cl, b[k], cl > 1 ? b[k + 1] : 0,
+			       cl > 2 ? b[k + 2] : 0, cl > 3 ? b[k + 3] : 0, cl > 4 ? b[k + 4] : 0, cl > 5 ? b[k + 5] : 0, cl > 6 ? b[k + 6] : 0,
+			       cl > 7 ? b[k + 7] : 0);
+			lines++;
+		}
+		if (b[k] == 0x05000000)
+			break;
+		k += cl;
 	}
 }
 

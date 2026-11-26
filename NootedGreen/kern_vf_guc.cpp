@@ -311,7 +311,7 @@ void vfReleaseG2HCredits(uint32_t count)
 // Keep a small lifecycle record keyed by context-image GGTT page and use the
 // array index as the local GuC ID. The VF quota is a local zero-based namespace.
 // A 16 KiB ring holds at most 819 five-dword stamp stores.
-constexpr uint32_t kVfPendingStamps = 1024;
+constexpr uint32_t kVfPendingStamps = 1024; // also kern_vf_events.cpp ICLWAITHANG
 
 // V366: pending stamp storage for redirected contexts. With 32 entries per
 // context, a command buffer of ~40+ encoders overflowed it, so semaphore
@@ -1515,6 +1515,19 @@ void vfMergeRedirectedStamps(bool dump) {
 				SYSLOG("ngreen", "V345: #%u id=%u slot=%llx done=%x limit=%x covered=%x busy=%d shared %x->%x head=%x tail=%x state=%u",
 				       dumps, gVfStampRedirects[i], reinterpret_cast<uint64_t>(c[i].shared), c[i].done, c[i].limit, c[i].covered,
 				       c[i].busy, c[i].before, *c[i].shared, c[i].head, c[i].tail, c[i].state);
+	// ICL: what the stuck contexts execute (ring words at the saved head).
+	if (dump && ngKext == NGKext::ICL && dumps <= 3)
+		for (uint32_t i = 0; i < live; i++) {
+			const auto &entry = gVfContexts[gVfStampRedirects[i]];
+			if (!c[i].busy || (c[i].head & 0x1FFFFCU) == (c[i].tail & 0x1FFFFCU) || !entry.ringBacking)
+				continue;
+			auto *ring = reinterpret_cast<volatile uint32_t *>(getter(entry.ringBacking));
+			const uint32_t at = (c[i].head & 0x3FFC) / 4;
+			if (ring && at + 12 < 0x4000 / 4)
+				SYSLOG("ngreen", "V345: id=%u at head: %08x %08x %08x %08x | %08x %08x %08x %08x | %08x %08x %08x %08x", gVfStampRedirects[i],
+				       ring[at], ring[at + 1], ring[at + 2], ring[at + 3], ring[at + 4], ring[at + 5], ring[at + 6], ring[at + 7], ring[at + 8],
+				       ring[at + 9], ring[at + 10], ring[at + 11]);
+		}
 }
 
 // ICL: Apple's driver orders the engines of one command buffer on the CPU
@@ -1722,7 +1735,12 @@ void vfRedirectStamps(uint32_t id, volatile uint32_t *ring, uint32_t ringSize, u
 			// the merge advances only past done work (on every stamp interrupt).
 			for (uint32_t r = 0; r < gVfStampRedirectCount && !found; r++) {
 				auto &other = gVfContexts[gVfStampRedirects[r]];
-				if (!other.stampRedirected || other.stampBacking != entry.stampBacking ||
+				// ICL: every task maps the same global stamp page (separate
+				// backing objects, one CPU page): a producer in another process
+				// counts; else the wait stays on the shared slot, which orders it
+				// behind every busy context and deadlocks across processes.
+				if (!other.stampRedirected || !other.stampBacking ||
+				    (other.stampBacking != entry.stampBacking && getter(other.stampBacking) != stamps) ||
 				    other.stampIndex != waits[w].slot || !other.contextBacking || !other.pendingStampCount)
 					continue;
 				const uint32_t first = other.pendingStamps[other.pendingStampHead];

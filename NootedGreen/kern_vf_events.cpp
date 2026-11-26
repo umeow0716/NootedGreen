@@ -260,6 +260,90 @@ void vfDumpResetContext(uint32_t id, mach_vm_address_t getterAddress) {
 				       t[6], t[7], t[8], t[9], t[10], t[11]);
 			}
 	}
+	// The hung submission: the first redirected stamp store in the ring whose
+	// value the private slot has not reached (GuC does not save a reset
+	// context, so the saved head is where it last switched out).
+	if (ring && entry.stampRedirected) {
+		const uint32_t own = (entry.descriptorLo & ~0xFFFU) + 0xF00;
+		const uint32_t done = *reinterpret_cast<volatile uint32_t *>(image + 0xF00);
+		const uint32_t words = 0x4000 / 4; // ICL RCS ring
+		uint32_t lastBb = ~0U, best = ~0U, bestValue = 0;
+		for (uint32_t i = 0; i + 5 < words; i++) {
+			if (ring[i] == 0x18800101)
+				lastBb = i;
+			else if ((ring[i] & 0xFFFF00FFU) == 0x7A000004U && ring[i + 2] == own && static_cast<int32_t>(ring[i + 4] - done) > 0 &&
+			         (best == ~0U || static_cast<int32_t>(ring[i + 4] - bestValue) < 0)) {
+				best = i;
+				bestValue = ring[i + 4];
+			}
+		}
+		uint32_t bbAt = ~0U;
+		for (uint32_t i = 0; best != ~0U && i < best; i++)
+			if (ring[i] == 0x18800101)
+				bbAt = i;
+		SYSLOG("ngreen", "ICLHUNG: id=%u done=%x first pending store %x at ring +%x, batch BB_START at +%x", id, done, bestValue,
+		       best != ~0U ? best * 4 : 0, bbAt != ~0U ? bbAt * 4 : 0);
+		(void)lastBb;
+		if (bbAt != ~0U) {
+			const uint64_t hb = ring[bbAt + 1] | (static_cast<uint64_t>(ring[bbAt + 2] & 0xFFFF) << 32);
+			static uint32_t hw[64];
+			if (vfPpgttRead(root & 0x7FFFFFF000ULL, hb, hw, 64))
+				for (uint32_t k = 0; k < 64; k += 8)
+					SYSLOG("ngreen", "ICLHUNG: %llx+%03x: %08x %08x %08x %08x %08x %08x %08x %08x", static_cast<unsigned long long>(hb), k * 4,
+					       hw[k], hw[k + 1], hw[k + 2], hw[k + 3], hw[k + 4], hw[k + 5], hw[k + 6], hw[k + 7]);
+			vfIclNoteHungBatch(id, hb);
+		}
+	}
+	// Producer-redirected semaphore waits (V348) shortly before the head: who
+	// was to write the awaited stamp, and how far did it get?
+	if (ring && (head & ~7U) < 0x4000) {
+		const uint32_t at = (head & 0x3FFFC) / 4;
+		for (uint32_t i = at >= 24 ? at - 24 : 0; i < at + 16; i += 8)
+			SYSLOG("ngreen", "ICLRING: id=%u +%03x: %08x %08x %08x %08x %08x %08x %08x %08x", id, i * 4, ring[i], ring[i + 1], ring[i + 2],
+			       ring[i + 3], ring[i + 4], ring[i + 5], ring[i + 6], ring[i + 7]);
+		for (uint32_t i = at >= 24 ? at - 24 : 0; i < at + 8; i++) {
+			if (ring[i] == 0x0E009002 && entry.stampBacking) {
+				// Wait on the task's shared stamp slot (advanced by the CPU merge).
+				const uint32_t value = ring[i + 1], slot = (ring[i + 2] & 0xFFF) / 64;
+				auto *stamps = getter(entry.stampBacking);
+				const uint32_t shared = stamps ? *reinterpret_cast<volatile uint32_t *>(stamps + slot * 64) : 0;
+				SYSLOG("ngreen", "ICLWAITHANG: id=%u ring +%x waits shared slot %u >= %x: shared=%x", id, i * 4, slot, value, shared);
+				for (uint32_t c = 0; c < gVfContextCapacity; c++) {
+					const auto &o = gVfContexts[c];
+					if (!o.contextBacking || o.stampBacking != entry.stampBacking || o.stampIndex != slot)
+						continue;
+					auto *oi = getter(o.contextBacking);
+					auto *oregs = oi ? reinterpret_cast<volatile uint32_t *>(oi + 0x1000) : nullptr;
+					SYSLOG("ngreen", "ICLWAITHANG:   writer id=%u class=%u private=%x pending %u [%x..] lost=%u redirected=%u head=%x tail=%x", c,
+					       o.engineClass, oi ? *reinterpret_cast<volatile uint32_t *>(oi + 0xF00) : 0, o.pendingStampCount,
+					       o.pendingStamps && o.pendingStampCount ? o.pendingStamps[o.pendingStampHead] : 0, o.pendingStampLost,
+					       o.stampRedirected, oregs ? oregs[5] : 0, oregs ? oregs[7] : 0);
+				}
+				continue;
+			}
+			if (ring[i] != 0x0E409002)
+				continue;
+			const uint32_t value = ring[i + 1], address = ring[i + 2];
+			bool known = false;
+			for (uint32_t c = 0; c < gVfContextCapacity && !known; c++) {
+				const auto &o = gVfContexts[c];
+				if (!o.contextBacking || (o.descriptorLo & ~0xFFFU) + 0xF00 != address)
+					continue;
+				known = true;
+				auto *oi = getter(o.contextBacking);
+				const uint32_t now = oi ? *reinterpret_cast<volatile uint32_t *>(oi + 0xF00) : 0;
+				const uint32_t first = o.pendingStamps && o.pendingStampCount ? o.pendingStamps[o.pendingStampHead] : 0;
+				const uint32_t last = o.pendingStamps && o.pendingStampCount ?
+					o.pendingStamps[(o.pendingStampHead + o.pendingStampCount - 1) % 1024U] : 0;
+				auto *oregs = oi ? reinterpret_cast<volatile uint32_t *>(oi + 0x1000) : nullptr;
+				SYSLOG("ngreen", "ICLWAITHANG: id=%u ring +%x waits %x >= %x: producer id=%u class=%u slot=%x pending %u [%x..%x] redirected=%u head=%x tail=%x",
+				       id, i * 4, address, value, c, o.engineClass, now, o.pendingStampCount, first, last, o.stampRedirected,
+				       oregs ? oregs[5] : 0, oregs ? oregs[7] : 0);
+			}
+			if (!known)
+				SYSLOG("ngreen", "ICLWAITHANG: id=%u ring +%x waits %x >= %x: no producer context", id, i * 4, address, value);
+		}
+	}
 	if (ring && (head & ~7U) < 0x4000) {
 		const uint32_t at = (head & 0x3FFFC) / 4;
 		const uint32_t from = at >= 8 ? at - 8 : 0;
