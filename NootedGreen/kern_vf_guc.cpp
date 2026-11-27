@@ -1706,6 +1706,8 @@ void vfRedirectStamps(uint32_t id, volatile uint32_t *ring, uint32_t ringSize, u
 			SYSLOG("ngreen", "V324: id=%u class=%u stamp redirected to GGTT 0x%x", id, entry.engineClass, own);
 		i = (i + length - 1) & (words - 1), guard += length - 1;
 	}
+	if (count && vfIclDumpWanted())
+		SYSLOG("ngreen", "V348: id=%u class=%u stores %u stamps first %x last %x", id, entry.engineClass, count, values[0], values[count - 1]);
 	if (count) {
 		const IOInterruptState saved = IOSimpleLockLockDisableInterrupt(gVfContextLock);
 		constexpr uint32_t capacity = kVfPendingStamps;
@@ -1765,7 +1767,8 @@ void vfRedirectStamps(uint32_t id, volatile uint32_t *ring, uint32_t ringSize, u
 		}
 		__asm__ volatile("mfence" ::: "memory");
 		IOSimpleLockUnlockEnableInterrupt(gVfContextLock, saved);
-		for (uint32_t w = 0; w < waitCount && waitLogs < 32; w++, waitLogs++)
+		const bool dumpWaits = vfIclDumpWanted();
+		for (uint32_t w = 0; w < waitCount && (waitLogs < 32 || dumpWaits); w++, waitLogs++)
 			SYSLOG("ngreen", "V348: id=%u waits slot %u >= %x -> %s 0x%x", id, waits[w].slot & 0xFFFU, waits[w].value,
 			       (waits[w].at & 0x80000000U) ? "producer" : "shared", waits[w].slot & ~0xFFFU);
 	}
