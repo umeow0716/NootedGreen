@@ -1914,7 +1914,9 @@ bool TglAccel::vfSubmitWorkItem(void *that, unsigned int legacyContextId,
 	// which are Gen12 already: the Gen11 gate does not apply to them.
 	// Opt-in (-ngiclmedia): two host hard freezes (11-26, 11-28) followed
 	// media sessions on the ICL accelerator; without it the gate drops them.
-	static const bool iclMedia = checkKernelArgument("-ngiclmedia");
+	static int iclMedia = -1;
+	if (iclMedia < 0)
+		iclMedia = checkKernelArgument("-ngiclmedia");
 	const bool videoEngine = gVfContexts[slot].engineClass == 1 || gVfContexts[slot].engineClass == 2;
 	if (ngKext == NGKext::ICL && gVfContexts[slot].contextBacking && !(iclMedia && videoEngine) &&
 	    checkKernelArgument("-ngicldry")) {
