@@ -89,8 +89,13 @@ static OSObject *gVfRcsPrologue;
 static uint64_t gVfRcsPrologueGpuPending;
 static volatile uint32_t *gVfRcsPrologueCpu;
 static uint64_t gVfRcsPrologueGpu;
+static constexpr uint32_t kVfRcsPrologueGlOffset = 0x800;
 
-static void vfBuildRcsPrologue(uint32_t *b) {
+// gl: variant for contexts marked by vfIclMarkGlContext (Apple's ICL GL
+// driver). GL keeps 3D state in the context across submissions (binding
+// table pool, depth buffers set once), so the variant skips the null
+// depth/stencil/HiZ/TE and binding table pool resets.
+static void vfBuildRcsPrologue(uint32_t *b, bool gl = false, uint64_t readback = 0xF00) {
 	size_t n = 0;
 	for (auto v : kRcsRingHead) b[n++] = v;
 	// ICL: Gen11 has no STATE_COMPUTE_MODE, so ICL batches never set it; with
@@ -175,7 +180,7 @@ static void vfBuildRcsPrologue(uint32_t *b) {
 	// batch patcher turns into MI_NOOPs when they are null; set the Gen12 null
 	// forms here: null depth (D32_FLOAT), null stencil (8 dwords), null HiZ,
 	// TE disabled (5 dwords).
-	if (ngKext == NGKext::ICL && !iclNoSelect) {
+	if (ngKext == NGKext::ICL && !iclNoSelect && !gl) {
 		const uint32_t nulls[] {0x78050006, (7U << 29) | (1U << 24), 0, 0, 0, 0, 0, 0,
 		                        0x78060006, 7U << 29, 0, 0, 0, 0, 0, 0,
 		                        0x78070003, 0, 0, 0, 0,
@@ -201,10 +206,12 @@ static void vfBuildRcsPrologue(uint32_t *b) {
 	// (binding tables are relative to Surface State Base); Mesa enables it in
 	// every context, and a VF context whose first run inherits that reads its
 	// binding tables from a host address.
-	b[n++] = 0x79190002;
-	b[n++] = 0;
-	b[n++] = 0;
-	b[n++] = 0;
+	if (!gl) {
+		b[n++] = 0x79190002;
+		b[n++] = 0;
+		b[n++] = 0;
+		b[n++] = 0;
+	}
 	}
 	// Debug readback of workaround registers into the prologue page.
 	if (ngKext == NGKext::ICL) {
@@ -212,8 +219,8 @@ static void vfBuildRcsPrologue(uint32_t *b) {
 		for (uint32_t i = 0; i < 8; i++) {
 			b[n++] = 0x12400002;
 			b[n++] = regs[i];
-			b[n++] = static_cast<uint32_t>(gVfRcsPrologueGpuPending + 0xF00 + i * 4);
-			b[n++] = static_cast<uint32_t>((gVfRcsPrologueGpuPending + 0xF00 + i * 4) >> 32);
+			b[n++] = static_cast<uint32_t>(gVfRcsPrologueGpuPending + readback + i * 4);
+			b[n++] = static_cast<uint32_t>((gVfRcsPrologueGpuPending + readback + i * 4) >> 32);
 		}
 	}
 	// ICL rings: the prologue replaces the submission's LRI CTX_CONTROL
@@ -265,7 +272,14 @@ static void vfLogPpgttWalk(uint32_t gucId, uint32_t engineClass, uint8_t *image)
 	}
 }
 
-static void vfInjectRcsPrologueIcl(volatile uint32_t *ring, uint32_t ringSize, uint32_t from, uint32_t to) {
+void vfIclMarkGlContext(uint32_t slot) {
+	if (gVfContexts && slot < gVfContextCount && gVfContexts[slot].iclGlLrca != gVfContexts[slot].lrcaPage) {
+		gVfContexts[slot].iclGlLrca = gVfContexts[slot].lrcaPage;
+		SYSLOG("ngreen", "ICLGL: ctx=%u keeps 3D state (binding table pool); GL prologue", slot);
+	}
+}
+
+static void vfInjectRcsPrologueIcl(volatile uint32_t *ring, uint32_t ringSize, uint32_t from, uint32_t to, bool gl) {
 	const uint32_t words = ringSize / 4;
 	if (!gVfRcsPrologueGpu || !ring || !words || (words & (words - 1)))
 		return;
@@ -273,8 +287,9 @@ static void vfInjectRcsPrologueIcl(volatile uint32_t *ring, uint32_t ringSize, u
 		auto w = [&](uint32_t k) -> volatile uint32_t & { return ring[(i + k) & (words - 1)]; };
 		if (w(0) != 0x11000001 || w(1) != 0x2244 || w(2) != 0x00080000)
 			continue;
-		w(1) = static_cast<uint32_t>(gVfRcsPrologueGpu);
-		w(2) = static_cast<uint32_t>(gVfRcsPrologueGpu >> 32);
+		const uint64_t gpu = gVfRcsPrologueGpu + (gl ? kVfRcsPrologueGlOffset : 0);
+		w(1) = static_cast<uint32_t>(gpu);
+		w(2) = static_cast<uint32_t>(gpu >> 32);
 		w(0) = 0x18800001; // MI_BATCH_BUFFER_START, GGTT
 		for (uint32_t k = 0; k < 3; k++)
 			__asm__ volatile("clflush (%0)" :: "r"(&w(k)) : "memory");
@@ -430,6 +445,8 @@ uint32_t TglAccel::vfCreateUkContext(void *that, uint64_t owner, int priority) {
 			gVfRcsPrologueGpuPending = gpu;
 			gVfRcsPrologueCpu = cpu;
 			vfBuildRcsPrologue(cpu);
+			if (ngKext == NGKext::ICL)
+				vfBuildRcsPrologue(cpu + kVfRcsPrologueGlOffset / 4, true, 0xF80);
 			for (size_t i = 0; i < PAGE_SIZE; i += 64)
 				__asm__ volatile("clflush (%0)" :: "r"(reinterpret_cast<uint8_t *>(cpu) + i) : "memory");
 			__asm__ volatile("mfence" ::: "memory");
@@ -1402,6 +1419,7 @@ bool TglAccel::vfAttachContextDesc(void *that, const uint32_t *descriptor) {
 
 	interruptState = IOSimpleLockLockDisableInterrupt(gVfContextLock);
 	auto &entry = gVfContexts[gucId];
+	entry.iclGlLrca = 0; // a reused id/LRCA starts as a Metal context
 	if (registered && policySet && entry.state == kVfGucContextRegistering)
 		entry.state = kVfGucContextRegistered;
 	else if (!registered)
@@ -1905,7 +1923,7 @@ bool TglAccel::vfSubmitWorkItem(void *that, unsigned int legacyContextId,
 	if (static_cast<uint32_t>(hwCsType) == 0 && ngKext == NGKext::ICL)
 		vfInjectRcsPrologueIcl(static_cast<volatile uint32_t *>(reinterpret_cast<void *>(
 			reinterpret_cast<uint8_t *(*)(void *)>(callback->vfSharedMappedBufferGetVirtualAddress)(ringBacking))),
-			ringSize, previousRingTail, ringTail);
+			ringSize, previousRingTail, ringTail, gVfContexts[slot].iclGlLrca == gVfContexts[slot].lrcaPage);
 	else if (static_cast<uint32_t>(hwCsType) == 0)
 		vfInjectRcsPrologue(static_cast<volatile uint32_t *>(reinterpret_cast<void *>(
 			reinterpret_cast<uint8_t *(*)(void *)>(callback->vfSharedMappedBufferGetVirtualAddress)(ringBacking))),

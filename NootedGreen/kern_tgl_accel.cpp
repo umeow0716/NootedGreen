@@ -482,6 +482,29 @@ static bool vfIclPpgttDummy(void *table, const void *range, uint64_t attributes)
 //   +0x00..0x0c same; TGL u32 +0x0c,+0x10 -> ICL u16 +0x0c,+0x0e;
 //   TGL +0x34/+0x38 -> ICL +0x38/+0x3c; TGL u8 +0x40 -> ICL u8 +0x4c;
 //   flags TGL u16 +0x42 -> ICL u16 +0x4e: bits 2-4 -> 0-2, bits >=5 -> k-1.
+// Debug (debug.ngicl_dumpproc): IGAccelCLContext token handlers that patch
+// STATE_BASE_ADDRESS / MI_LOAD_REGISTER_MEM addresses (mesh emulation's 3D
+// segment reaches the gate unpatched). info: +0 command ptr, +8 stream start,
+// +0x22 command type, +0x3c ok flag.
+static mach_vm_address_t gOrgIclTokSba {}, gOrgIclTokLrm {};
+static void vfIclTokLog(const char *what, uint8_t *info, uint8_t before) {
+	auto *cmd = *reinterpret_cast<uint32_t **>(info);
+	auto *start = *reinterpret_cast<uint32_t **>(info + 8);
+	SYSLOG("ngreen", "ICLTOK: %s at +%lx type %u ok %u->%u cmd %08x %08x %08x", what, cmd && start ? static_cast<long>(cmd - start) * 4 : -1L,
+	       *reinterpret_cast<uint16_t *>(info + 0x22), before, info[0x3c], cmd ? cmd[0] : 0, cmd ? cmd[1] : 0, cmd ? cmd[2] : 0);
+}
+static void vfIclTokSba(void *ctx, uint8_t *info) {
+	const uint8_t before = info[0x3c];
+	FunctionCast(vfIclTokSba, gOrgIclTokSba)(ctx, info);
+	if (vfIclDumpWanted())
+		vfIclTokLog("SBA", info, before);
+}
+static void vfIclTokLrm(void *ctx, uint8_t *info) {
+	const uint8_t before = info[0x3c];
+	FunctionCast(vfIclTokLrm, gOrgIclTokLrm)(ctx, info);
+	if (vfIclDumpWanted())
+		vfIclTokLog("LRM", info, before);
+}
 static mach_vm_address_t gOrgIclResourceInit {};
 static bool vfIclResourceInit(void *res, uint8_t *args, uint64_t size) {
 	constexpr uint64_t kTgl = 0xEC0, kIcl = 0xEC8, kTail = 0xE78;
@@ -2404,6 +2427,8 @@ bool TglAccel::processKext(KernelPatcher &patcher, size_t index, mach_vm_address
 				{"__ZN31IGHardwarePerProcessPageTable6410remapRangeERK14IGAddressRangeyy", vfIclPpgttRemap, gOrgIclPpgttRemap},
 				{"__ZN31IGHardwarePerProcessPageTable6413mapRangeDummyERK14IGAddressRangey", vfIclPpgttDummy, gOrgIclPpgttDummy},
 				{"__ZN15IGAccelResource10initializeEP22IOAccelNewResourceArgsy", vfIclResourceInit, gOrgIclResourceInit},
+				{"__ZN16IGAccelCLContext38process_token_IndirectStateBaseAddressER24IOAccelCommandStreamInfo", vfIclTokSba, gOrgIclTokSba},
+				{"__ZN16IGAccelCLContext26process_token_MILoadRegMemER24IOAccelCommandStreamInfo", vfIclTokLrm, gOrgIclTokLrm},
 			};
 			PANIC_COND(!patcher.routeMultiple(index, iclRoutes, address, size), "ngreen",
 				"Cannot route ICL accelerator power/display-mode transitions");
@@ -3101,7 +3126,12 @@ bool TglAccel::start(void *that, void *provider)
 		// Apple's ICL GL driver compiles Gen11 shaders the gate cannot run
 		// (no GL translator yet): without a GL bundle, OpenGL uses Apple's
 		// software renderer, which is correct. -ngiclgl keeps the bundle.
-		if (!checkKernelArgument("-ngiclgl")) {
+		if (checkKernelArgument("-ngiclglfront")) {
+			// GL front bundle (/Library/GPUBundles): wraps Apple's ICL GL driver
+			// and translates its compiled shaders.
+			service->setProperty("IOGLBundleName", "NootedGreenICLGLDriver");
+			SYSLOG("ngreen", "ICL: IOGLBundleName -> NootedGreenICLGLDriver");
+		} else if (!checkKernelArgument("-ngiclgl")) {
 			service->removeProperty("IOGLBundleName");
 			SYSLOG("ngreen", "ICL: IOGLBundleName removed; OpenGL renders in software");
 		}

@@ -222,6 +222,10 @@ struct VfGucContext {
 	VfGucContextState state;
 	bool enablePending;
 	bool disablePending;
+	// ICL: LRCA of this context when its batches program a binding table
+	// pool (Apple's GL driver keeps 3D state in the context): it gets the
+	// GL prologue variant.
+	uint32_t iclGlLrca;
 	void *task;
 	OSObject *contextBacking;
 	OSObject *ringBacking;
@@ -248,6 +252,7 @@ void vfEndStampRedirectLocked(VfGucContext &entry);
 extern IOSimpleLock *gVfContextLock;
 
 extern VfGucContext *gVfContexts;
+extern uint32_t gVfContextCount;
 
 extern uint32_t gVfContextCapacity;
 
@@ -620,6 +625,7 @@ volatile uint64_t *vfDirectPteBase(void *that);
 void vfDumpResetContext(uint32_t id, mach_vm_address_t getterAddress);
 
 void vfWakeVideoBatch(uint64_t root, volatile uint32_t *ring, uint32_t ringSize, uint32_t from, uint32_t to);
+void vfIclMarkGlContext(uint32_t slot);
 void vfIclDryRun(uint32_t id, uint64_t root, volatile uint32_t *ring, uint32_t ringSize, uint32_t from, uint32_t to, bool renderEngine);
 void vfTglDumpBatches(uint32_t id, uint64_t root, volatile uint32_t *ring, uint32_t ringSize, uint32_t from, uint32_t to);
 void vfIclRegisterSysctl();

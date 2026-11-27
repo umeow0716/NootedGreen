@@ -400,7 +400,7 @@ namespace {
 					break;
 				}
 			}
-			if (n && !(n & (n - 1))) {
+			if ((n && !(n & (n - 1))) || vfIclDumpWanted()) {
 				char self[32] {};
 				proc_selfname(self, sizeof(self));
 				SYSLOG("ngreen", "ICLRUN: ctx=%u (%s) batch %llx +%x %08x: %s (#%u)", id, self, static_cast<unsigned long long>(bb),
@@ -516,8 +516,24 @@ namespace {
 					}
 					return refuse("stencil buffer enabled without room", at[2]), 0;
 				}
-				if (d && !nullAddr && ((d[1] >> 29) != 7 || ((d[1] >> 27) & 1)))
+				if (d && !nullAddr && ((d[1] >> 29) != 7 || ((d[1] >> 27) & 1))) {
+					// Depth without an enabled stencil buffer (Apple's GL driver
+					// sends DEPTH + STENCIL apart from HIER/CLEAR_PARAMS): Gen12
+					// DEPTH has the same length; rewrite it in place and drop the
+					// Gen11 STENCIL (Gen12 stencil stays disabled).
+					if (!st || !(st[1] >> 31)) {
+						const uint32_t lod = d[4] & 0xF, width = (d[4] >> 4) & 0x3FFF, height = d[4] >> 18;
+						const uint32_t minArray = (d[5] >> 10) & 0x7FF, depth = d[5] >> 21;
+						const uint32_t g12[8] = {0x78050006,
+						                         (d[1] & 0x3FFFF) | (((d[1] >> 18) & 7) << 24) | (d[1] & (1U << 28)) | (d[1] & (7U << 29)),
+						                         d[2], d[3], (width << 1) | (height << 17), (d[5] & 0x7F) | (minArray << 8) | (depth << 20),
+						                         d[6], (d[7] & 0x7FFF) | (lod << 16) | (d[7] & (0x7FFU << 21))};
+						if (!block(at[1], g12, 8) || (st && !noop(at[2], 5)))
+							return 0;
+						return run;
+					}
 					return refuse("depth buffer set without room", at[1]), 0;
+				}
 				if (st && !noop(at[2], 5))
 					return 0;
 				if (d && !rewrite(at[1] + 1, (7U << 29) | (((d[1] >> 18) & 7) << 24)))
@@ -788,6 +804,8 @@ namespace {
 					if (!rewrite(k, dw & ~(1U << 11)))
 						return false;
 				}
+				if (dw == 0x79190002 && renderEngine && k + 1 < len && (batch[k + 1] & (1U << 11)))
+					vfIclMarkGlContext(id); // binding table pool enabled: context keeps 3D state
 				if (dw == 0x61010014) {
 					if (batch[k + 1] & 1)
 						generalBase = (batch[k + 1] & ~0xFFFULL) | (static_cast<uint64_t>(batch[k + 2] & 0xFFFF) << 32);
