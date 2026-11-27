@@ -1758,12 +1758,12 @@ void vfRedirectStamps(uint32_t id, volatile uint32_t *ring, uint32_t ringSize, u
 			// driver waits on the next stamp of the share group): natively any
 			// later store >= it releases it; here the merge never passes the
 			// waiter's own pending stamps, a permanent deadlock. -ngiclfuture
-			// drops such waits.
+			// drops such waits in GL contexts (Metal's must keep their order).
 			static int dropFuture = -1;
 			if (dropFuture < 0)
 				dropFuture = checkKernelArgument("-ngiclfuture");
 			bool future = false;
-			if (!found && dropFuture) {
+			if (!found && dropFuture && entry.iclGlLrca && entry.iclGlLrca == entry.lrcaPage) {
 				future = true;
 				for (uint32_t r = 0; r < gVfStampRedirectCount && future; r++) {
 					auto &other = gVfContexts[gVfStampRedirects[r]];
