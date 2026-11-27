@@ -176,7 +176,18 @@ extern "C" uint64_t ngDecodeKernelBinary(const void *header, void *device, void 
 		gCache[key] = {use};
 	}
 	pthread_mutex_unlock(&gLock);
-	return ngOrigDecodeKernelBinary(use ? use : header, device, info, stats);
+	const uint64_t ok = ngOrigDecodeKernelBinary(use ? use : header, device, info, stats);
+	// decodeCompilerOutput finds the next SIMD variant's header at this one +
+	// info->+8 (binary size after the header) + 0x28, computed from the binary
+	// decoded: report the original's size, not the translation's.
+	if (use && info) {
+		KernelHeader t;
+		memcpy(&t, use, sizeof(t));
+		const size_t translated = sizeof(t) + t.nameSize + t.kernelHeapSize + t.generalStateHeapSize + t.dynamicStateHeapSize +
+		                          t.surfaceStateHeapSize + t.patchListSize;
+		*reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(info) + 8) += static_cast<uint32_t>(total - translated);
+	}
+	return ok;
 }
 
 // Graphics shaders: ShaderInfo::initialize (vtable slot 0) points the object
