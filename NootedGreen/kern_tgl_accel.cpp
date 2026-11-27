@@ -474,6 +474,51 @@ static bool vfIclPpgttDummy(void *table, const void *range, uint64_t attributes)
 		rw = checkKernelArgument("-ngicldummyrw");
 	return FunctionCast(vfIclPpgttDummy, gOrgIclPpgttDummy)(table, range, rw ? attributes | 2 : attributes);
 }
+// IOAccelNewResourceArgs: the private tail at 0xe78 is 0x44 bytes on TGL
+// (args 0xec0) and 0x50 bytes on ICL (args 0xec8). The ICL kext refuses
+// anything shorter, so the TGL VA driver's (ngva) buffers failed with
+// kIOReturnError. Re-lay the tail out the ICL way (offsets from both kexts'
+// IGAccelResource::initialize/ComputeLevelOffsetXY/flag users):
+//   +0x00..0x0c same; TGL u32 +0x0c,+0x10 -> ICL u16 +0x0c,+0x0e;
+//   TGL +0x34/+0x38 -> ICL +0x38/+0x3c; TGL u8 +0x40 -> ICL u8 +0x4c;
+//   flags TGL u16 +0x42 -> ICL u16 +0x4e: bits 2-4 -> 0-2, bits >=5 -> k-1.
+static mach_vm_address_t gOrgIclResourceInit {};
+static bool vfIclResourceInit(void *res, uint8_t *args, uint64_t size) {
+	constexpr uint64_t kTgl = 0xEC0, kIcl = 0xEC8, kTail = 0xE78;
+	if (!args || size != kTgl)
+		return FunctionCast(vfIclResourceInit, gOrgIclResourceInit)(res, args, size);
+	auto *a = static_cast<uint8_t *>(IOMalloc(kIcl));
+	if (!a)
+		return false;
+	lilu_os_memcpy(a, args, kTail);
+	memset(a + kTail, 0, kIcl - kTail);
+	const uint8_t *t = args + kTail;
+	uint8_t *o = a + kTail;
+	auto rd32 = [&](size_t off) { uint32_t v; lilu_os_memcpy(&v, t + off, 4); return v; };
+	auto wr = [&](size_t off, const void *v, size_t n) { lilu_os_memcpy(o + off, v, n); };
+	wr(0, t, 0xC);
+	const uint16_t w0 = static_cast<uint16_t>(rd32(0xC)), w1 = static_cast<uint16_t>(rd32(0x10));
+	wr(0xC, &w0, 2);
+	wr(0xE, &w1, 2);
+	wr(0x38, t + 0x34, 8);
+	o[0x4C] = t[0x40];
+	uint16_t f;
+	lilu_os_memcpy(&f, t + 0x42, 2);
+	const uint16_t g = static_cast<uint16_t>(((f >> 2) & 0x7) | ((f >> 1) & ~0xFU & 0x7FF0));
+	wr(0x4E, &g, 2);
+	static bool logged;
+	bool mid = rd32(0x3C) != 0;
+	for (size_t off = 0x14; off < 0x34; off += 4)
+		mid |= rd32(off) != 0;
+	if (!logged && (mid || (f & 0x1003))) {
+		logged = true;
+		SYSLOG("ngreen", "ICLRES: TGL tail fields without ICL mapping dropped (flags %04x)", f);
+	}
+	const bool ok = FunctionCast(vfIclResourceInit, gOrgIclResourceInit)(res, a, kIcl);
+	lilu_os_memcpy(args, a, kTail);
+	IOFree(a, kIcl);
+	return ok;
+}
 static bool vfIclPpgttMap(void *table, const void *range, uint64_t physical, uint64_t attributes) {
 	return FunctionCast(vfIclPpgttMap, gOrgIclPpgttMap)(table, range, physical, attributes | 2);
 }
@@ -2356,6 +2401,7 @@ bool TglAccel::processKext(KernelPatcher &patcher, size_t index, mach_vm_address
 				{"__ZN31IGHardwarePerProcessPageTable648mapRangeERK14IGAddressRangeyy", vfIclPpgttMap, gOrgIclPpgttMap},
 				{"__ZN31IGHardwarePerProcessPageTable6410remapRangeERK14IGAddressRangeyy", vfIclPpgttRemap, gOrgIclPpgttRemap},
 				{"__ZN31IGHardwarePerProcessPageTable6413mapRangeDummyERK14IGAddressRangey", vfIclPpgttDummy, gOrgIclPpgttDummy},
+				{"__ZN15IGAccelResource10initializeEP22IOAccelNewResourceArgsy", vfIclResourceInit, gOrgIclResourceInit},
 			};
 			PANIC_COND(!patcher.routeMultiple(index, iclRoutes, address, size), "ngreen",
 				"Cannot route ICL accelerator power/display-mode transitions");

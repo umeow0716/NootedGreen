@@ -1910,7 +1910,10 @@ bool TglAccel::vfSubmitWorkItem(void *that, unsigned int legacyContextId,
 		vfWakeVideoBatch(root & 0x7FFFFFF000ULL, reinterpret_cast<volatile uint32_t *>(getter(ringBacking)), ringSize,
 		                 previousRingTail, ringTail);
 	}
-	if (ngKext == NGKext::ICL && gVfContexts[slot].contextBacking && checkKernelArgument("-ngicldry")) {
+	// Video engines (GuC class 1 VCS, 2 VECS) run the TGL VA driver's batches,
+	// which are Gen12 already: the Gen11 gate does not apply to them.
+	if (ngKext == NGKext::ICL && gVfContexts[slot].contextBacking && gVfContexts[slot].engineClass != 1 &&
+	    gVfContexts[slot].engineClass != 2 && checkKernelArgument("-ngicldry")) {
 		auto getter = reinterpret_cast<uint8_t *(*)(void *)>(callback->vfSharedMappedBufferGetVirtualAddress);
 		auto *image = getter(gVfContexts[slot].contextBacking);
 		auto *regs = image ? reinterpret_cast<volatile uint32_t *>(image + 0x1000) : nullptr;
