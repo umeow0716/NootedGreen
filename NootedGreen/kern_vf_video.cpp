@@ -90,6 +90,19 @@ void vfWakeVideoBatch(uint64_t root, volatile uint32_t *ring, uint32_t ringSize,
 			// V383: HEVC batches (HCP or HuC pipe mode select) run only when ngva
 			// fixed them and marked them (MI_NOOP ID 0x4e47); the rest end at
 			// their first dword, so the video engine runs nothing.
+			// ICL accelerator: Tahoe's ICL VA driver's own (Gen11) batches start
+			// with MI_FLUSH_DW + MI_STORE_DATA_IMM; only those ngva converted
+			// (marker at dword 6) may run, the rest hang the Gen12 video engine.
+			if (ngKext == NGKext::ICL && b[0] == 0x13000082 && b[5] == 0x10000002 && b[6] != 0x00404E47) {
+				static uint32_t gen11Drops = 0;
+				if (gen11Drops++ < 8) {
+					char self[24] {};
+					proc_selfname(self, sizeof(self));
+					SYSLOG("ngreen", "ICLVA: dropped unconverted Gen11 video batch %llx (%s)", static_cast<unsigned long long>(bb), self);
+				}
+				b[0] = 0x05000000;
+				__asm__ volatile("clflush (%0)\n\tmfence" :: "r"(&b[0]) : "memory");
+			}
 			if (b[0] != 0x05000000) {
 				const uint32_t room = (PAGE_SIZE - (bb & 0xFFF)) / 4;
 				bool marked = false;
