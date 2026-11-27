@@ -748,12 +748,15 @@ bool iclToGen12(const Submission &sub) {
 			if (h == 0x73a00001 && i + 2 < n && vp9Session && static_cast<uint64_t>(b[i + 1]) + b[i + 2] <= at<uint32_t>(vp9Session->pool, 8))
 				bitstream = true;
 			if (h == 0x73820077 && i + 121 <= n) {
-				// Memory attributes (MOCS) as the Linux media driver sets them on
-				// this MOCS table; the row-store cache select bit stays.
+				// Memory attributes (MOCS) as the TGL VA driver sets them for its
+				// HCP surfaces (0x1a pictures/metadata, 0xe the rest); with the
+				// Linux media driver's 6/0xa the decoded picture never became
+				// CPU-visible on the ICL accelerator. The row-store cache select
+				// bit stays.
 				static const uint8_t attributes[] = {3, 6, 9, 12, 15, 18, 21, 24, 27, 30, 33, 36, 53, 56, 59, 62, 65, 82, 85, 88, 91,
 					94, 97, 100, 103, 106, 109, 112, 115, 118};
 				for (const uint32_t j : attributes)
-					b[i + j] = (b[i + j] & 0x1000) | (j == 3 || j == 18 || j == 21 || j == 33 || j == 82 ? 6 : 0xa);
+					b[i + j] = (b[i + j] & 0x1000) | (j == 3 || j == 18 || j == 21 || j == 33 || j == 82 ? 0x1a : 0xe);
 				// Row stores the driver keeps in the internal cache, at their
 				// Gen12 offsets (deblocking line, metadata line).
 				if (b[i + 6] & 0x1000) b[i + 4] = 0x6000;

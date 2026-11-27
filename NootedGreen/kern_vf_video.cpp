@@ -50,6 +50,10 @@ bool vfPpgttRead(uint64_t root, uint64_t va, uint32_t *out, uint32_t count) {
 	return true;
 }
 
+// debug.ngva_dump=N: dump the next N video batches (as relocated, V299).
+static int gVaDump;
+SYSCTL_INT(_debug, OID_AUTO, ngva_dump, CTLFLAG_RW | CTLFLAG_LOCKED, &gVaDump, 0, "");
+
 void vfWakeVideoBatch(uint64_t root, volatile uint32_t *ring, uint32_t ringSize, uint32_t from, uint32_t to) {
 	const uint32_t words = ringSize / 4;
 	if (!root || !ring || !words || (words & (words - 1)))
@@ -66,7 +70,8 @@ void vfWakeVideoBatch(uint64_t root, volatile uint32_t *ring, uint32_t ringSize,
 		if (map) {
 			auto *b = reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress() + (bb & 0xFFF));
 			static uint32_t dumpedBatches = 0;
-			if (checkKernelArgument("-ngvadump") && b[5] != 0x05000000 && dumpedBatches++ < 3)
+			const bool dumpNow = gVaDump > 0 && b[5] != 0x05000000 && gVaDump--;
+			if (dumpNow || (checkKernelArgument("-ngvadump") && b[5] != 0x05000000 && dumpedBatches++ < 3))
 				for (uint32_t k = 0; k + 7 < (PAGE_SIZE - (bb & 0xFFF)) / 4 && k < 512; k += 8) {
 					SYSLOG("ngreen", "V299: batch %llx +%03x: %08x %08x %08x %08x %08x %08x %08x %08x", static_cast<unsigned long long>(bb),
 					       k * 4, b[k], b[k + 1], b[k + 2], b[k + 3], b[k + 4], b[k + 5], b[k + 6], b[k + 7]);
@@ -74,6 +79,14 @@ void vfWakeVideoBatch(uint64_t root, volatile uint32_t *ring, uint32_t ringSize,
 					for (uint32_t e = k; e < k + 8; e++) end |= b[e] == 0x05000000;
 					if (end) break;
 				}
+			if (dumpNow)
+				for (uint32_t k = 0; k + 2 < (PAGE_SIZE - (bb & 0xFFF)) / 4 && b[k] != 0x05000000; k++)
+					if (b[k] == 0x73820077 || b[k] == 0x7383001B) {
+						const uint64_t va = b[k + 1] | (static_cast<uint64_t>(b[k + 2] & 0xFFFF) << 32);
+						SYSLOG("ngreen", "V299: %08x dw1 %llx pte %llx +4k %llx +1M %llx", b[k], static_cast<unsigned long long>(va),
+						       static_cast<unsigned long long>(vfPpgttLeaf(root, va)), static_cast<unsigned long long>(vfPpgttLeaf(root, va + 0x1000)),
+						       static_cast<unsigned long long>(vfPpgttLeaf(root, va + 0x100000)));
+					}
 			// V383: HEVC batches (HCP or HuC pipe mode select) run only when ngva
 			// fixed them and marked them (MI_NOOP ID 0x4e47); the rest end at
 			// their first dword, so the video engine runs nothing.
@@ -300,6 +313,7 @@ void vfIclRegisterSysctl() {
 		sysctl_register_oid(&sysctl__debug_ngicl_noopmask);
 		sysctl_register_oid(&sysctl__debug_ngicl_kernels);
 		sysctl_register_oid(&sysctl__debug_ngicl_peek);
+		sysctl_register_oid(&sysctl__debug_ngva_dump);
 		// ngicldump=<proc>: dump that process's first batches from boot.
 		if (PE_parse_boot_argn("ngicldump", gIclDumpProc, sizeof(gIclDumpProc)))
 			gIclDumpBoot = 48;
