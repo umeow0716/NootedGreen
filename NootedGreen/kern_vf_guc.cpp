@@ -1754,8 +1754,41 @@ void vfRedirectStamps(uint32_t id, volatile uint32_t *ring, uint32_t ringSize, u
 				if (found)
 					producer = (other.descriptorLo & ~0xFFFU) + kVfPrivateStampOffset;
 			}
+			// A wait for a stamp no context has stored or queued yet (Apple's GL
+			// driver waits on the next stamp of the share group): natively any
+			// later store >= it releases it; here the merge never passes the
+			// waiter's own pending stamps, a permanent deadlock. -ngiclfuture
+			// drops such waits.
+			static int dropFuture = -1;
+			if (dropFuture < 0)
+				dropFuture = checkKernelArgument("-ngiclfuture");
+			bool future = false;
+			if (!found && dropFuture) {
+				future = true;
+				for (uint32_t r = 0; r < gVfStampRedirectCount && future; r++) {
+					auto &other = gVfContexts[gVfStampRedirects[r]];
+					if (!other.stampRedirected || other.stampIndex != waits[w].slot)
+						continue;
+					auto *img = other.contextBacking ? getter(other.contextBacking) : nullptr;
+					const uint32_t done = img ? *reinterpret_cast<volatile uint32_t *>(img + kVfPrivateStampOffset) : 0;
+					if (static_cast<int32_t>(done - waits[w].value) >= 0)
+						future = false;
+					for (uint32_t q = 0; q < other.pendingStampCount && future; q++)
+						if (static_cast<int32_t>(other.pendingStamps[(other.pendingStampHead + q) % kVfPendingStamps] - waits[w].value) >= 0)
+							future = false;
+				}
+				if (future) {
+					auto at = [&](uint32_t k) -> volatile uint32_t & { return ring[((waits[w].at & 0xFFFFFFU) + k) & (words - 1)]; };
+					for (uint32_t k = 0; k < 4; k++)
+						at(k) = 0;
+					for (uint32_t k = 0; k < 4; k++)
+						__asm__ volatile("clflush (%0)" :: "r"(&at(k)) : "memory");
+				}
+			}
 			waits[w].at |= found ? 0x80000000U : 0;
 			waits[w].slot |= producer & ~0xFFFU;
+			if (future)
+				waits[w].slot |= 0xFFF00000U;
 			if (found) {
 				auto at = [&](uint32_t k) -> volatile uint32_t & { return ring[((waits[w].at & 0xFFFFFFU) + k) & (words - 1)]; };
 				at(2) = producer;
