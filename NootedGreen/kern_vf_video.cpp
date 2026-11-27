@@ -374,6 +374,7 @@ namespace {
 		bool displayRt = false; // the last PS binding table's bt[0] has Surface Pitch 0x3FFFF
 		bool tiledRt = false;   // ... and is a Y-tiled 2D surface
 		bool sawBtp = false;    // a PS binding table pointer was seen in this batch
+		bool deferred = false;  // EXPERIMENT exp&0x2000000: GPU-written 3D state (mesh emulation)
 		uint64_t dynamicBase = 0, instructionBase = 0, surfaceBase = 0, generalBase = 0;
 		uint32_t iddStart = 0, kernels = 0, shaders = 0, blits = 0, noops = 0;
 		const IclIsaEntry *todo[8] {};
@@ -657,6 +658,8 @@ namespace {
 			// or the older uncompacted mov null 0x4E474B31.
 			static const uint32_t kMarker[2] = {0x647f0061, 0x00107f00};
 			static const uint32_t kOldMarker[4] = {0x80000061, 0x00014220, 0x00000000, 0x4E474B31};
+			if (deferred && !allowTable)
+				return true; // the GPU writes this segment's STATE_BASE_ADDRESS before it runs
 			if (!instructionBase)
 				return refuse("shader before STATE_BASE_ADDRESS", at);
 			const uint64_t va = instructionBase + (ksp & ~0x3FULL);
@@ -806,6 +809,22 @@ namespace {
 				}
 				if (dw == 0x79190002 && renderEngine && k + 1 < len && (batch[k + 1] & (1U << 11)))
 					vfIclMarkGlContext(id); // binding table pool enabled: context keeps 3D state
+				if (dw == 0x61010014 && (exp & 0x2000000) && renderEngine && k + 11 < len && !(batch[k + 1] & 1) && !(batch[k + 10] & 1) &&
+				    batch[k + 10]) {
+					// EXPERIMENT: Apple's mesh emulation writes a STATE_BASE_ADDRESS
+					// template (heap offsets, no modify bits) that its compute
+					// kernels complete on the GPU. Its shaders cannot be checked
+					// here; Gen12's command pre-parser must not run ahead of the
+					// GPU writes (the first of the batch's duplicate PIPE_CONTROLs
+					// becomes MI_ARB_CHECK pre-parser disable; the prologue
+					// re-enables it).
+					if (!deferred && len > 12 && (batch[0] >> 16) == 0x7a00 && (batch[6] >> 16) == 0x7a00) {
+						const uint32_t off[6] = {0x02800101, 0, 0, 0, 0, 0};
+						if (!block(0, off, 6))
+							return false;
+					}
+					deferred = true;
+				}
 				if (dw == 0x61010014) {
 					if (batch[k + 1] & 1)
 						generalBase = (batch[k + 1] & ~0xFFFULL) | (static_cast<uint64_t>(batch[k + 2] & 0xFFFF) << 32);

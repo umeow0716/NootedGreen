@@ -486,12 +486,19 @@ static bool vfIclPpgttDummy(void *table, const void *range, uint64_t attributes)
 // STATE_BASE_ADDRESS / MI_LOAD_REGISTER_MEM addresses (mesh emulation's 3D
 // segment reaches the gate unpatched). info: +0 command ptr, +8 stream start,
 // +0x22 command type, +0x3c ok flag.
-static mach_vm_address_t gOrgIclTokSba {}, gOrgIclTokLrm {};
+static mach_vm_address_t gOrgIclTokSba {}, gOrgIclTokLrm {}, gOrgIclTokAny {};
 static void vfIclTokLog(const char *what, uint8_t *info, uint8_t before) {
 	auto *cmd = *reinterpret_cast<uint32_t **>(info);
 	auto *start = *reinterpret_cast<uint32_t **>(info + 8);
 	SYSLOG("ngreen", "ICLTOK: %s at +%lx type %u ok %u->%u cmd %08x %08x %08x", what, cmd && start ? static_cast<long>(cmd - start) * 4 : -1L,
 	       *reinterpret_cast<uint16_t *>(info + 0x22), before, info[0x3c], cmd ? cmd[0] : 0, cmd ? cmd[1] : 0, cmd ? cmd[2] : 0);
+}
+static void vfIclTokAny(void *ctx, uint8_t *info) {
+	if (vfIclDumpWanted()) {
+		auto *t = *reinterpret_cast<uint16_t **>(info + 0x18);
+		SYSLOG("ngreen", "ICLTOK: sideband token %04x %04x type %u", t ? t[0] : 0xFFFF, t ? t[1] : 0xFFFF, *reinterpret_cast<uint16_t *>(info + 0x22));
+	}
+	FunctionCast(vfIclTokAny, gOrgIclTokAny)(ctx, info);
 }
 static void vfIclTokSba(void *ctx, uint8_t *info) {
 	const uint8_t before = info[0x3c];
@@ -2429,6 +2436,7 @@ bool TglAccel::processKext(KernelPatcher &patcher, size_t index, mach_vm_address
 				{"__ZN15IGAccelResource10initializeEP22IOAccelNewResourceArgsy", vfIclResourceInit, gOrgIclResourceInit},
 				{"__ZN16IGAccelCLContext38process_token_IndirectStateBaseAddressER24IOAccelCommandStreamInfo", vfIclTokSba, gOrgIclTokSba},
 				{"__ZN16IGAccelCLContext26process_token_MILoadRegMemER24IOAccelCommandStreamInfo", vfIclTokLrm, gOrgIclTokLrm},
+				{"__ZN16IGAccelCLContext20processSidebandTokenER24IOAccelCommandStreamInfo", vfIclTokAny, gOrgIclTokAny},
 			};
 			PANIC_COND(!patcher.routeMultiple(index, iclRoutes, address, size), "ngreen",
 				"Cannot route ICL accelerator power/display-mode transitions");

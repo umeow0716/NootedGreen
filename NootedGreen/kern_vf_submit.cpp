@@ -98,6 +98,8 @@ static constexpr uint32_t kVfRcsPrologueGlOffset = 0x800;
 static void vfBuildRcsPrologue(uint32_t *b, bool gl = false, uint64_t readback = 0xF00) {
 	size_t n = 0;
 	for (auto v : kRcsRingHead) b[n++] = v;
+	if (ngKext == NGKext::ICL)
+		b[n++] = 0x02800100; // MI_ARB_CHECK: pre-parser enable (a batch may have disabled it)
 	// ICL: Gen11 has no STATE_COMPUTE_MODE, so ICL batches never set it; with
 	// the context's default, command streamer reads (LRM of indirect dispatch
 	// arguments) miss shader writes and indirect dispatches run with stale
