@@ -1259,7 +1259,15 @@ bool TglAccel::vfPpgtt64RemapDescriptor(void *that,
 	                                  const NGIGAddressRange &range,
 	                                  void *descriptor)
 {
-	PANIC_COND(!that || !descriptor || !callback->oVfPpgtt64RemapDescriptor ||
+	// synchronizeWith passes the source's 1 GiB descriptor unchecked; a source
+	// with nothing mapped there (seen on a display mode change right after
+	// boot, ICL) has none, and the native body would dereference it. Nothing
+	// to share: leave the destination as it is.
+	if (that && !descriptor) {
+		SYSLOG("ngreen", "VF descriptor remap of %llx with no source descriptor skipped", static_cast<unsigned long long>(range.start));
+		return false;
+	}
+	PANIC_COND(!that || !callback->oVfPpgtt64RemapDescriptor ||
 	           !callback->vfPageDescriptorRetain ||
 	           !callback->vfPageDescriptorRelease,
 		"ngreen", "Missing VF shared-descriptor remap boundary");

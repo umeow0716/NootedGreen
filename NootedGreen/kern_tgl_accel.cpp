@@ -736,8 +736,7 @@ bool TglAccel::processKext(KernelPatcher &patcher, size_t index, mach_vm_address
 				"Cannot block ICL user clients");
 			SYSLOG("ngreen", "ICL: user clients blocked (kernel-only bring-up)");
 		}
-		if (ngKext == NGKext::ICL)
-			vfIclRegisterSysctl();
+		vfIclRegisterSysctl(); // debug sysctls (batch dumps) in both modes
 		V373::install(patcher);
 		if (!familyLayoutMatches(patcher, index, address, size)) {
 			gTglAccelDisabled = true;

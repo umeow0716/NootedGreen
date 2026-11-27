@@ -1017,6 +1017,39 @@ static bool iclPatchBatch(uint32_t id, uint64_t root, uint64_t bb, const uint32_
 	return true;
 }
 
+// TGL mode debug: the batches (first 512 dwords of each) a process named by
+// debug.ngicl_dumpproc submits, for comparing with the ICL driver's.
+void vfTglDumpBatches(uint32_t id, uint64_t root, volatile uint32_t *ring, uint32_t ringSize, uint32_t from, uint32_t to) {
+	const uint32_t words = ringSize / 4;
+	if (!root || !ring || !words || (words & (words - 1)) || !vfIclDumpWanted())
+		return;
+	static uint32_t batch[512], dumps;
+	for (uint32_t i = from / 4 % words, end = to / 4 % words, guard = 0; i != end && guard < 1024 && dumps < 16; i = (i + 1) & (words - 1), guard++) {
+		if (ring[i] != 0x18800101)
+			continue;
+		const uint64_t bb = ring[(i + 1) & (words - 1)] | (static_cast<uint64_t>(ring[(i + 2) & (words - 1)] & 0xFFFF) << 32);
+		uint32_t n = 0;
+		while (n < 512) {
+			const uint32_t take = static_cast<uint32_t>((0x1000 - ((bb + n * 4) & 0xFFF)) / 4);
+			const uint32_t c = take < 512 - n ? take : 512 - n;
+			if (!vfPpgttRead(root, bb + n * 4, batch + n, c))
+				break;
+			n += c;
+		}
+		dumps++;
+		SYSLOG("ngreen", "TGLDUMP: ctx=%u batch %llx dwords=%u", id, static_cast<unsigned long long>(bb), n);
+		for (uint32_t k = 0; k + 8 <= n; k += 8) {
+			SYSLOG("ngreen", "TGLDUMP: %llx+%04x: %08x %08x %08x %08x %08x %08x %08x %08x", static_cast<unsigned long long>(bb), k * 4,
+			       batch[k], batch[k + 1], batch[k + 2], batch[k + 3], batch[k + 4], batch[k + 5], batch[k + 6], batch[k + 7]);
+			bool end = false;
+			for (uint32_t e = k; e < k + 8; e++)
+				end |= batch[e] == 0x05000000;
+			if (end)
+				break;
+		}
+	}
+}
+
 void vfIclDryRun(uint32_t id, uint64_t root, volatile uint32_t *ring, uint32_t ringSize, uint32_t from, uint32_t to, bool renderEngine) {
 	const uint32_t words = ringSize / 4;
 	if (!root || !ring || !words || (words & (words - 1)))

@@ -621,6 +621,7 @@ void vfDumpResetContext(uint32_t id, mach_vm_address_t getterAddress);
 
 void vfWakeVideoBatch(uint64_t root, volatile uint32_t *ring, uint32_t ringSize, uint32_t from, uint32_t to);
 void vfIclDryRun(uint32_t id, uint64_t root, volatile uint32_t *ring, uint32_t ringSize, uint32_t from, uint32_t to, bool renderEngine);
+void vfTglDumpBatches(uint32_t id, uint64_t root, volatile uint32_t *ring, uint32_t ringSize, uint32_t from, uint32_t to);
 void vfIclRegisterSysctl();
 // PPGTT root (PDP0) from a logical ring context's register state: walk its
 // MI_LOAD_REGISTER_IMM blocks (offsets are engine relative).

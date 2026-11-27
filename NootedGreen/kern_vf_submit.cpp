@@ -93,6 +93,15 @@ static uint64_t gVfRcsPrologueGpu;
 static void vfBuildRcsPrologue(uint32_t *b) {
 	size_t n = 0;
 	for (auto v : kRcsRingHead) b[n++] = v;
+	// ICL: Gen11 has no STATE_COMPUTE_MODE, so ICL batches never set it; with
+	// the context's default, command streamer reads (LRM of indirect dispatch
+	// arguments) miss shader writes and indirect dispatches run with stale
+	// sizes. Set it as Apple's TGL driver does (it is GPGPU pipeline state
+	// that survives the reselects below and in the batches).
+	if (ngKext == NGKext::ICL) {
+		const uint32_t scm[] {0x69041302, 0x61050000, 0x03980110};
+		for (auto v : scm) b[n++] = v;
+	}
 	// V316: the 3DSTATE commands below need the 3D pipeline. Pipeline selection
 	// is context state, and a context whose first run inherits the engine's
 	// state may sit in the media/GPGPU pipeline (FrameStatistics walkers, host
@@ -1912,6 +1921,12 @@ bool TglAccel::vfSubmitWorkItem(void *that, unsigned int legacyContextId,
 	}
 	// Video engines (GuC class 1 VCS, 2 VECS) run the TGL VA driver's batches,
 	// which are Gen12 already: the Gen11 gate does not apply to them.
+	if (ngKext != NGKext::ICL && gVfContexts[slot].contextBacking && gVfContexts[slot].engineClass == 0 && vfIclDumpWanted()) {
+		auto getter = reinterpret_cast<uint8_t *(*)(void *)>(callback->vfSharedMappedBufferGetVirtualAddress);
+		auto *image = getter(gVfContexts[slot].contextBacking);
+		vfTglDumpBatches(static_cast<uint32_t>(slot), vfLrcPpgttRoot(image ? reinterpret_cast<volatile uint32_t *>(image + 0x1000) : nullptr) & 0x7FFFFFF000ULL,
+		                 reinterpret_cast<volatile uint32_t *>(getter(ringBacking)), ringSize, previousRingTail, ringTail);
+	}
 	// Opt-in (-ngiclmedia): two host hard freezes (11-26, 11-28) followed
 	// media sessions on the ICL accelerator; without it the gate drops them.
 	static int iclMedia = -1;
