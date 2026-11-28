@@ -21,8 +21,10 @@ Working on macOS Tahoe 26.7 (`25G229`) and 26.7.2 (`25G332`):
 - OpenGL (hardware) and OpenCL through the ICL GL front bundle
 - Tessellation, MSAA and Metal GPU timestamps/counters (ICL stack)
 - H.264 hardware decode and encode through VideoToolbox
-- HEVC hardware decode (Main, 8-bit) and encode (Main, I/P frames; no B
-  frames) through VideoToolbox
+- HEVC hardware decode (Main and Main 10) and encode (Main and Main 10,
+  I/P frames; no B frames) through VideoToolbox
+- VTPixelTransferSession conversions and scaling on the GPU (VideoToolbox's
+  Metal path; AppleGVA's VEBOX pixel processor is declined)
 - VP9 hardware decode (profiles 0 and 2, up to 4096 wide)
 - Looking Glass output at 1920x1080 144 Hz (separate `lg-macos` project)
 - Safari decodes H.264 and HEVC on the GPU (same VideoToolbox front)

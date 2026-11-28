@@ -11,6 +11,7 @@
 // Gen11 ISA; Gen12 rebuilds placed in Resources replace them when present.
 // Load the driver, convert its description and SPS, and answer tag 0xe here.
 #include <dlfcn.h>
+#include <execinfo.h>
 #include <mach/mach.h>
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
@@ -1216,8 +1217,21 @@ bool hookPlugin() {
 } // namespace
 
 extern "C" __attribute__((visibility("default")))
+// VTPixelTransferSession asks AppleGVA's pixel processor first, and its jobs
+// need the VEBOX this device lacks (BGRA sides came out blank). Refuse the
+// processor's accelerator: VideoToolbox then uses its Metal transfer instead.
+bool forPixelProcess() {
+	static const auto prepare = reinterpret_cast<uintptr_t>(dlsym(RTLD_DEFAULT, "AVFPixelProcess_PrepareToTransferImages"));
+	void *frames[10];
+	const int n = prepare ? backtrace(frames, 10) : 0;
+	for (int i = 1; i < n; i++)
+		if (reinterpret_cast<uintptr_t>(frames[i]) - prepare < 0x400) return true;
+	return false;
+}
+
 int AVD_CreateAVDAccelerator(void **accelerator, const void *input, void *metadata) {
 	if (!load()) return 7;
+	if (forPixelProcess()) return 7;
 	if (hevcEncoderClient()) {
 		static const bool icl = loadIcl() &&
 			at<void *>(reinterpret_cast<uint8_t *>(iclBase), iclSubmitSlot) == dlsym(RTLD_DEFAULT, "IOAccelVideoContextSubmitDataBuffers") &&
