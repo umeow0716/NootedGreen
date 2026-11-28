@@ -886,6 +886,16 @@ namespace {
 						       sm[4], sm[5], sm[6], sm[7]);
 				} else if (op == 0x7002) {
 					iddStart = batch[k + 3];
+				} else if (op == 0x7100 || op == 0x7103 || op == 0x7104) {
+					// Media pipeline MEDIA_OBJECT / _WALKER / _GRPID (Apple's ICL
+					// VA driver's VPHAL kernels): an untranslated Gen11 kernel
+					// hangs the render engine (GuC reset).
+					uint32_t idd[8] {};
+					if (!dynamicBase || !vfPpgttRead(root, dynamicBase + iddStart + (batch[k + 1] & 0x3F) * 32, idd, 8))
+						return refuse("media interface descriptor unreadable", k);
+					kernels++;
+					if (!kernelOk(idd[0], k, true))
+						return false;
 				} else if (op == 0x7105) {
 					uint32_t idd[8] {};
 					if (!dynamicBase || !vfPpgttRead(root, dynamicBase + iddStart + (batch[k + 1] & 0x3F) * 32, idd, 8))
