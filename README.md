@@ -28,6 +28,9 @@ Working on macOS Tahoe 26.7 (`25G229`) and 26.7.2 (`25G332`):
 - VP9 hardware decode (profiles 0 and 2, up to 4096 wide)
 - Looking Glass output at 1920x1080 144 Hz (separate `lg-macos` project)
 - Safari decodes H.264 and HEVC on the GPU (same VideoToolbox front)
+- MPS, MPSGraph and Core ML on the GPU (ML Program models; NeuralNetwork
+  models and Vision once the process uses Metal)
+- ScreenCaptureKit capture
 - Safari WebGL/WebGL2 and WebGPU (ICL stack). Tahoe's WebGPU refuses
   any VM unless enabled once: `defaults write -g WebKitAllowWebGPUOnVMs -bool YES`
 
