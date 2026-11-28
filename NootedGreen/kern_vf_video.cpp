@@ -1036,14 +1036,6 @@ namespace {
 	};
 }
 
-// STATE_BASE_ADDRESS lives in the hardware context, so a batch may use the
-// bases an earlier batch of the same context programmed.
-static struct {
-	uint32_t id;
-	uint64_t dynamicBase, instructionBase, surfaceBase, generalBase;
-	bool displayRt, tiledRt;
-} gIclBases[64];
-
 static IclPatcher::Edit gIclEdits[kIclMaxEdits];
 static IclPatcher::Block gIclBlocks[kIclMaxBlocks];
 
@@ -1064,18 +1056,29 @@ static bool iclPatchBatch(uint32_t id, uint64_t root, uint64_t bb, const uint32_
 		if (!gIclExpProc[0] || !strncmp(self, gIclExpProc, sizeof(self) - 1))
 			p.exp = gIclExp;
 	}
-	auto &slot = gIclBases[id % 64];
-	if (slot.id == id) {
-		p.dynamicBase = slot.dynamicBase;
-		p.instructionBase = slot.instructionBase;
-		p.surfaceBase = slot.surfaceBase;
-		p.generalBase = slot.generalBase;
-		p.displayRt = slot.displayRt;
-		p.tiledRt = slot.tiledRt;
+	// STATE_BASE_ADDRESS lives in the hardware context, so a batch may use the
+	// bases an earlier batch of the same context programmed. Kept per context
+	// (a shared id-hashed table let one context evict another's instruction
+	// base: every later VPHAL batch of it was dropped, video came out black).
+	VfGucContext *ctx = gVfContexts && id < gVfContextCount ? &gVfContexts[id] : nullptr;
+	if (ctx) {
+		p.generalBase = ctx->iclBases[0];
+		p.surfaceBase = ctx->iclBases[1];
+		p.dynamicBase = ctx->iclBases[2];
+		p.instructionBase = ctx->iclBases[3];
+		p.displayRt = ctx->iclDisplayRt;
+		p.tiledRt = ctx->iclTiledRt;
 	}
 	if (!p.scan() || !p.apply())
 		return false;
-	slot = {id, p.dynamicBase, p.instructionBase, p.surfaceBase, p.generalBase, p.displayRt, p.tiledRt};
+	if (ctx) {
+		ctx->iclBases[0] = p.generalBase;
+		ctx->iclBases[1] = p.surfaceBase;
+		ctx->iclBases[2] = p.dynamicBase;
+		ctx->iclBases[3] = p.instructionBase;
+		ctx->iclDisplayRt = p.displayRt;
+		ctx->iclTiledRt = p.tiledRt;
+	}
 	static uint32_t runs = 0;
 	if (runs++ < 32)
 		SYSLOG("ngreen", "ICLRUN: ctx=%u batch %llx runs: %u kernels, %u shaders, %u table rewrites, %u commands nooped", id,

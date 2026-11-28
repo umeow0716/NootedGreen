@@ -1424,6 +1424,8 @@ bool TglAccel::vfAttachContextDesc(void *that, const uint32_t *descriptor) {
 	interruptState = IOSimpleLockLockDisableInterrupt(gVfContextLock);
 	auto &entry = gVfContexts[gucId];
 	entry.iclGlLrca = 0; // a reused id/LRCA starts as a Metal context
+	for (auto &b : entry.iclBases) b = 0;
+	entry.iclDisplayRt = entry.iclTiledRt = false;
 	if (registered && policySet && entry.state == kVfGucContextRegistering)
 		entry.state = kVfGucContextRegistered;
 	else if (!registered)
@@ -1949,11 +1951,10 @@ bool TglAccel::vfSubmitWorkItem(void *that, unsigned int legacyContextId,
 		vfTglDumpBatches(static_cast<uint32_t>(slot), vfLrcPpgttRoot(image ? reinterpret_cast<volatile uint32_t *>(image + 0x1000) : nullptr) & 0x7FFFFFF000ULL,
 		                 reinterpret_cast<volatile uint32_t *>(getter(ringBacking)), ringSize, previousRingTail, ringTail);
 	}
-	// Opt-in (-ngiclmedia): two host hard freezes (11-26, 11-28) followed
-	// media sessions on the ICL accelerator; without it the gate drops them.
+	// Media on the ICL accelerator is on by default; -ngiclnomedia turns it off.
 	static int iclMedia = -1;
 	if (iclMedia < 0)
-		iclMedia = checkKernelArgument("-ngiclmedia");
+		iclMedia = !checkKernelArgument("-ngiclnomedia");
 	const bool videoEngine = gVfContexts[slot].engineClass == 1 || gVfContexts[slot].engineClass == 2;
 	if (ngKext == NGKext::ICL && gVfContexts[slot].contextBacking && !(iclMedia && videoEngine) &&
 	    checkKernelArgument("-ngicldry")) {

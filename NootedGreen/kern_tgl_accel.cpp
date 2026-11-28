@@ -547,7 +547,7 @@ static bool vfIclResourceInit(void *res, uint8_t *args, uint64_t size) {
 	constexpr uint64_t kTgl = 0xEC0, kIcl = 0xEC8, kTail = 0xE78;
 	static int iclMedia = -1;
 	if (iclMedia < 0)
-		iclMedia = checkKernelArgument("-ngiclmedia");
+		iclMedia = !checkKernelArgument("-ngiclnomedia");
 	if (!iclMedia || !args || size != kTgl)
 		return FunctionCast(vfIclResourceInit, gOrgIclResourceInit)(res, args, size);
 	auto *a = static_cast<uint8_t *>(IOMalloc(kIcl));

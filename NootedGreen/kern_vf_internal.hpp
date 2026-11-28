@@ -226,6 +226,12 @@ struct VfGucContext {
 	// pool (Apple's GL driver keeps 3D state in the context): it gets the
 	// GL prologue variant.
 	uint32_t iclGlLrca;
+	// ICL gate: STATE_BASE_ADDRESS bases this context's batches programmed
+	// (general, surface, dynamic, instruction) and the last render target
+	// kind. They live in the hardware context, so later batches may rely on
+	// them (TGL VPHAL batches leave the instruction base unmodified).
+	uint64_t iclBases[4];
+	bool iclDisplayRt, iclTiledRt;
 	void *task;
 	OSObject *contextBacking;
 	OSObject *ringBacking;
