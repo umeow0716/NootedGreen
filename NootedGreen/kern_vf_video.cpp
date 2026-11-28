@@ -89,69 +89,6 @@ bool vfPpgttRead(uint64_t root, uint64_t va, uint32_t *out, uint32_t count) {
 static int gVaDump;
 SYSCTL_INT(_debug, OID_AUTO, ngva_dump, CTLFLAG_RW | CTLFLAG_LOCKED, &gVaDump, 0, "");
 
-// Tahoe's own ICL (Gen11) VA driver: its H.264 (MFX AVC) decode batch -> Gen12
-// in place (WebKit's sandboxed decoder loads this driver in-process; our VA
-// front cannot be loaded there). False when the batch is something else.
-static bool vfIclAvcDecodeToGen12(volatile uint32_t *b, uint32_t room) {
-	// Recognize: MFX_PIPE_MODE_SELECT for AVC (standard 2) decode (bit 4 clear).
-	bool avc = false;
-	for (uint32_t i = 0; i + 1 < room && b[i] != 0x05000000U; i++)
-		if (b[i] == 0x70000003U) {
-			avc = (b[i + 1] & 0x1F) == 2;
-			break;
-		}
-	if (!avc)
-		return false;
-	// Leading MI_FLUSH_DW -> MI_FORCE_WAKEUP (MFX power well), rest MI_NOOP.
-	if (b[0] == 0x13000082U && !b[1] && !b[2] && !b[3]) {
-		b[0] = 0x0E800000U;
-		b[1] = 0x03000200U;
-	}
-	for (uint32_t i = 0; i + 1 < room && b[i] != 0x05000000U;) {
-		const uint32_t d = b[i];
-		uint32_t n = 1;
-		if (d >> 29 == 0) {
-			const uint32_t op = (d >> 23) & 0x3F;
-			if (op == 0x20 || op == 0x24 || op == 0x29)
-				n = (op == 0x20 ? (d & 0x3FF) : (d & 0xFF)) + 2;
-			else if (op == 0x26)
-				n = (d & 0x3F) + 2;
-			else if (op == 0x22)
-				n = (d & 0xFF) + 2;
-			else if (op >= 0x10)
-				n = (d & 0x3F) + 2;
-		} else if (d >> 29 == 3) {
-			n = (d >> 16) == 0x6800 ? 1 : (d & 0xFFF) + 2;
-			if (d == 0x70000003U && i + 1 < room) {
-				b[i + 1] &= ~0x40000U; // Extended Stream-Out without a buffer writes to address 0
-			} else if (d == 0x70010004U && i + 5 < room) {
-				// MFX_SURFACE_STATE: Gen12 surface format numbering (PLANAR_420_8
-				// keeps interleave), and the Cr offset Gen12 reads separately.
-				if ((b[i + 3] & 0xF8000000U) == 0x08000000U)
-					b[i + 3] |= 0x40000000U;
-				if (!b[i + 5])
-					b[i + 5] = b[i + 4];
-			} else if (d == 0x70020042U && i + 52 < room) {
-				// MFX_PIPE_BUF_ADDR_STATE: no compression on the decoded picture,
-				// Gen12 row-store offsets, Gen12 MOCS for the stream-out/status.
-				b[i + 6] &= ~0x400U;
-				if (b[i + 13] == 0x4000U) b[i + 13] = 0x8000U;
-				if (b[i + 16] == 0x6000U) b[i + 16] = 0xC000U;
-				if (b[i + 51] == 0x0EU) b[i + 51] = 0x1AU;
-			} else if (d == 0x70040008U && i + 4 < room && b[i + 4] == 0x2000U) {
-				b[i + 4] = 0x4000U; // MFX_BSP_BUF_BASE_ADDR_STATE row-store offset
-			}
-		} else {
-			n = (d & 0xFF) + 2;
-		}
-		i += n;
-	}
-	for (uint32_t i = 0; i < room; i += 16)
-		__asm__ volatile("clflush (%0)" :: "r"(&b[i]) : "memory");
-	__asm__ volatile("mfence" ::: "memory");
-	return true;
-}
-
 void vfWakeVideoBatch(uint64_t root, volatile uint32_t *ring, uint32_t ringSize, uint32_t from, uint32_t to) {
 	const uint32_t words = ringSize / 4;
 	if (!root || !ring || !words || (words & (words - 1)))
@@ -200,18 +137,6 @@ void vfWakeVideoBatch(uint64_t root, volatile uint32_t *ring, uint32_t ringSize,
 			// ICL accelerator: Tahoe's ICL VA driver's own (Gen11) batches start
 			// with MI_FLUSH_DW + MI_STORE_DATA_IMM; only those ngva converted
 			// (marker at dword 6) may run, the rest hang the Gen12 video engine.
-			static int iclAvc = -1;
-			if (iclAvc < 0)
-				iclAvc = !checkKernelArgument("-ngiclnoavc");
-			if (ngKext == NGKext::ICL && iclAvc && b[0] == 0x13000082 && b[5] == 0x10000002 && b[6] != 0x00404E47 &&
-			    vfIclAvcDecodeToGen12(b, (PAGE_SIZE - (bb & 0xFFF)) / 4)) {
-				static uint32_t avcLogs = 0;
-				if (avcLogs++ < 4) {
-					char self[24] {};
-					proc_selfname(self, sizeof(self));
-					SYSLOG("ngreen", "ICLVA: converted Gen11 AVC decode batch %llx (%s)", static_cast<unsigned long long>(bb), self);
-				}
-			}
 			if (ngKext == NGKext::ICL && b[0] == 0x13000082 && b[5] == 0x10000002 && b[6] != 0x00404E47) {
 				static uint32_t gen11Drops = 0;
 				if (gen11Drops++ < 8) {
@@ -811,23 +736,6 @@ namespace {
 			logs++;
 			char self[24] {};
 			proc_selfname(self, sizeof(self));
-			static uint32_t kernDumps = 0;
-			if (allowTable && kernDumps < 3 && checkKernelArgument("-ngiclkdump")) {
-				// Debug: the untranslated kernel's length (to its first 16 zero
-				// bytes) and the free (zero) space after it in the heap.
-				static uint32_t big[8192];
-				if (vfPpgttRead(root, va, big, 8192)) {
-					kernDumps++;
-					uint32_t end = 0;
-					while (end + 4 <= 8192 && (big[end] | big[end + 1] | big[end + 2] | big[end + 3])) end += 2;
-					uint32_t free = end;
-					while (free < 8192 && !big[free]) free++;
-					SYSLOG("ngreen", "ICLKERN: %s va %llx len %u zeros after %u", self, static_cast<unsigned long long>(va), end * 4, (free - end) * 4);
-					for (uint32_t i = 0; i < end && i < 1024; i += 8)
-						SYSLOG("ngreen", "ICLKERN: +%04x %08x %08x %08x %08x %08x %08x %08x %08x", i * 4, big[i], big[i + 1], big[i + 2], big[i + 3],
-						       big[i + 4], big[i + 5], big[i + 6], big[i + 7]);
-				}
-			}
 			if (logs < 16 || !(logs & (logs - 1)))
 				SYSLOG("ngreen", "ICLRUN: ctx=%u (%s) batch %llx +%x %08x: kernel %llx untranslated (%08x %08x %08x %08x) (#%u)", id,
 				       self, static_cast<unsigned long long>(bb), at * 4, batch[at], static_cast<unsigned long long>(va), kernel[0], kernel[1],
