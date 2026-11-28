@@ -16,6 +16,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <unordered_map>
+#include <algorithm>
 
 // Every gld* name libGFXShared may look up (dlsym on this bundle also
 // searches Apple driver dependencies such as libGPUSupportMercury, which
@@ -224,6 +225,85 @@ bool install(Hook &h, uint64_t slide, FillProgram replacement) {
 	return true;
 }
 
+// OpenCL: decodeKernelBinary(CHAL_INTEL::tagKernelInfo *, ...) gets every CL
+// kernel (built-ins and user programs). tagKernelInfo: +0 data (kernel heap,
+// then the other heaps, then the patch list), +8 data size, +0xc kernel heap
+// size, +0x20 patch list size. Replace the data with the Gen12 kernel heap
+// followed by the original remaining bytes.
+Hook gClDecode = {"opencl", 0x7ffb0be7e14a, {0x55, 0x48, 0x89, 0xE5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53}, 13, {~0U, ~0U, ~0U}};
+std::unordered_map<uint64_t, std::vector<uint8_t> *> gClKernels;
+using ClDecode = uint64_t (*)(uint8_t *, void *, void **, void *);
+uint64_t clDecode(uint8_t *info, void *shared, void **out, void *scope) {
+	auto *data = *reinterpret_cast<uint8_t **>(info);
+	const uint32_t total = *reinterpret_cast<uint32_t *>(info + 8), heap = *reinterpret_cast<uint32_t *>(info + 0xc),
+	               patch = *reinterpret_cast<uint32_t *>(info + 0x20);
+	// The patch list follows the kernel heap and the general/dynamic/surface
+	// state heaps (+0x10/+0x14/+0x18); user programs carry 4 more bytes after it.
+	const uint32_t listAt = heap + *reinterpret_cast<uint32_t *>(info + 0x10) + *reinterpret_cast<uint32_t *>(info + 0x14) +
+	                        *reinterpret_cast<uint32_t *>(info + 0x18);
+	if (data && heap >= 16 && listAt <= total && patch <= total - listAt && memcmp(data, kNgMarker, sizeof(kNgMarker))) {
+		const uint64_t key = fnv1a(data, total);
+		pthread_mutex_lock(&gLock);
+		std::vector<uint8_t> *use;
+		auto it = gClKernels.find(key);
+		if (it != gClKernels.end()) {
+			use = it->second;
+		} else {
+			use = nullptr;
+			std::vector<uint8_t> g12;
+			std::string err;
+			const char *name = reinterpret_cast<const char *>(info + 0x48);
+			// THREAD_PAYLOAD (token 22) skip offsets point into the kernel
+			// (past its per-thread payload load): map them to the Gen12 code.
+			uint8_t *list = data + listAt;
+			std::vector<uint32_t> offs;
+			std::vector<uint32_t> where;
+			bool listOk = true;
+			for (uint32_t q = 0; q + 8 <= patch;) {
+				uint32_t token, tokenSize;
+				memcpy(&token, list + q, 4);
+				memcpy(&tokenSize, list + q + 4, 4);
+				if (tokenSize < 8 || q + tokenSize > patch) {
+					listOk = false;
+					break;
+				}
+				if (token == 22 && tokenSize >= 8 + 14 * 4)
+					for (uint32_t f = 0; f < 2; f++) {
+						uint32_t v;
+						memcpy(&v, list + q + 8 + (12 + f) * 4, 4);
+						if (v) {
+							offs.push_back(v);
+							where.push_back(listAt + q + 8 + (12 + f) * 4);
+						}
+					}
+				q += tokenSize;
+			}
+			if (!listOk)
+				os_log_error(gLog, "ngl: CL kernel %{public}.40s: bad patch list; left untranslated", name);
+			else if (!ngTranslateGen11(data, heap, g12, err, nullptr, false, &offs))
+				os_log_error(gLog, "ngl: CL kernel %{public}.40s: translation failed: %{public}s", name, err.c_str());
+			else {
+				const uint32_t newHeap = std::max<uint32_t>(heap, (static_cast<uint32_t>(g12.size()) + 63) & ~63U);
+				use = new std::vector<uint8_t>(newHeap + (total - heap));
+				memcpy(use->data(), g12.data(), g12.size());
+				memcpy(use->data() + newHeap, data + heap, total - heap);
+				for (size_t m = 0; m < offs.size(); m++)
+					memcpy(use->data() + newHeap - heap + where[m], &offs[m], 4);
+				os_log(gLog, "ngl: CL kernel %{public}.40s: gen11 %u -> gen12 %zu bytes", name, heap, g12.size());
+			}
+			gClKernels[key] = use;
+		}
+		pthread_mutex_unlock(&gLock);
+		if (use) {
+			const uint32_t newHeap = static_cast<uint32_t>(use->size()) - (total - heap);
+			*reinterpret_cast<uint8_t **>(info) = use->data();
+			*reinterpret_cast<uint32_t *>(info + 8) = static_cast<uint32_t>(use->size());
+			*reinterpret_cast<uint32_t *>(info + 0xc) = newHeap;
+		}
+	}
+	return reinterpret_cast<ClDecode>(gClDecode.trampoline)(info, shared, out, scope);
+}
+
 // Built-in raw Gen11 kernels the driver copies with fixed sizes (IGClear3D
 // and IGBlit3D sets, byte-identical to the Metal driver's): rewritten in place.
 uint64_t gSlide;
@@ -326,5 +406,6 @@ __attribute__((constructor)) static void nglInit() {
 	unsigned n = 0;
 	for (int i = 0; i < 4; i++)
 		n += install(gHooks[i], slide, kFill[i]);
-	os_log(gLog, "ngl: Apple GL driver wrapped, %u/4 FillProgram hooks", n);
+	const bool cl = install(gClDecode, slide, reinterpret_cast<FillProgram>(&clDecode));
+	os_log(gLog, "ngl: Apple GL driver wrapped, %u/4 FillProgram hooks, OpenCL kernels %{public}s", n, cl ? "translated" : "stay Gen11");
 }

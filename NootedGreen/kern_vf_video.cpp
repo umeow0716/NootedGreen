@@ -944,7 +944,9 @@ namespace {
 					}
 					deferred = true;
 				}
-				if (dw == 0x61010014) {
+				// STATE_BASE_ADDRESS: Metal emits 22 dwords, OpenCL the 16-dword
+				// form; the bases the gate needs (dw1-11) have the same layout.
+				if (op == 0x6101 && cl >= 12) {
 					if (batch[k + 1] & 1)
 						generalBase = (batch[k + 1] & ~0xFFFULL) | (static_cast<uint64_t>(batch[k + 2] & 0xFFFF) << 32);
 					if (batch[k + 4] & 1)

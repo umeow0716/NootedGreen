@@ -455,7 +455,7 @@ std::string diagText(iga_context_t ctx) {
 
 } // namespace
 
-std::string ngTranslateText(const std::string &gen11, bool dropDbg0) {
+std::string ngTranslateText(const std::string &gen11, bool dropDbg0, const std::vector<int> &markBefore) {
 	std::vector<std::string> lines;
 	std::stringstream ss(gen11);
 	for (std::string l; std::getline(ss, l);)
@@ -470,7 +470,19 @@ std::string ngTranslateText(const std::string &gen11, bool dropDbg0) {
 	// Marker the kernel driver checks before it lets a kernel run on Gen12 (kNgMarker).
 	std::string out = "(W)     mov (8|M0)               r127.0<1>:f   r127.0<8;8,1>:f {Compacted}\n";
 	static const std::regex dbg0(R"(^\s*\(W\)\s+mov\s+\(1\|M0\)\s+dbg0\.0<1>:ud\s+0:\w+.*)");
+	static const std::regex labelLine(R"(^\s*L\d+:\s*$)");
+	int instruction = 0;
 	for (size_t i = 0; i < lines.size(); i++) {
+		const bool isInst = !std::regex_match(lines[i], labelLine) && lines[i].find_first_not_of(" \t") != std::string::npos;
+		if (isInst) {
+			for (size_t m = 0; m < markBefore.size(); m++)
+				if (markBefore[m] == instruction) {
+					char mark[96];
+					snprintf(mark, sizeof(mark), "(W)     mov (1|M0)               null<1>:ud    0x%08X:ud\n", 0x4E470000U + static_cast<unsigned>(m));
+					out += mark;
+				}
+			instruction++;
+		}
 		if (dropDbg0 && std::regex_match(lines[i], dbg0))
 			continue;
 		ctx.line(static_cast<int>(i));
@@ -480,7 +492,7 @@ std::string ngTranslateText(const std::string &gen11, bool dropDbg0) {
 }
 
 bool ngTranslateGen11(const void *in, size_t inLen, std::vector<uint8_t> &out, std::string &err, std::string *gen12Text,
-                      bool dropDbg0) {
+                      bool dropDbg0, std::vector<uint32_t> *offsets) {
 	iga_context_t c11 = nullptr, c12 = nullptr;
 	iga_context_options_t o11 = IGA_CONTEXT_OPTIONS_INIT(IGA_GEN11), o12 = IGA_CONTEXT_OPTIONS_INIT(IGA_GEN12p1);
 	bool ok = false;
@@ -491,7 +503,24 @@ bool ngTranslateGen11(const void *in, size_t inLen, std::vector<uint8_t> &out, s
 		char *text = nullptr;
 		if (iga_context_disassemble(c11, &dopts, in, static_cast<uint32_t>(inLen), nullptr, nullptr, &text) != IGA_SUCCESS || !text)
 			throw Fail {"gen11 disassembly: " + diagText(c11)};
-		const std::string g12 = ngTranslateText(text, dropDbg0);
+		// Instruction index of each requested Gen11 offset (compacted = 8 bytes).
+		std::vector<int> marks;
+		if (offsets)
+			for (uint32_t want : *offsets) {
+				const auto *b = static_cast<const uint8_t *>(in);
+				uint32_t at = 0;
+				int index = 0;
+				while (at < want && at + 8 <= inLen) {
+					uint32_t dw0;
+					memcpy(&dw0, b + at, 4);
+					at += (dw0 & (1U << 29)) ? 8 : 16;
+					index++;
+				}
+				if (at != want)
+					throw Fail {"offset " + std::to_string(want) + " is not an instruction boundary"};
+				marks.push_back(index);
+			}
+		const std::string g12 = ngTranslateText(text, dropDbg0, marks);
 		if (gen12Text)
 			*gen12Text = g12;
 		iga_assemble_options_t aopts = IGA_ASSEMBLE_OPTIONS_INIT();
@@ -503,6 +532,18 @@ bool ngTranslateGen11(const void *in, size_t inLen, std::vector<uint8_t> &out, s
 		if (size < sizeof(kNgMarker) || memcmp(bits, kNgMarker, sizeof(kNgMarker)))
 			throw Fail {"marker not encoded as expected"};
 		out.assign(static_cast<uint8_t *>(bits), static_cast<uint8_t *>(bits) + size);
+		for (size_t m = 0; offsets && m < offsets->size(); m++) {
+			uint32_t found = ~0U;
+			for (uint32_t at = 0; at + 16 <= size && found == ~0U; at += 8) {
+				uint32_t imm;
+				memcpy(&imm, out.data() + at + 12, 4);
+				if (imm == 0x4E470000U + m && (out[at] & 0x7F) == 0x61)
+					found = at;
+			}
+			if (found == ~0U)
+				throw Fail {"offset marker not found"};
+			(*offsets)[m] = found;
+		}
 		ok = true;
 	} catch (const Fail &f) {
 		err = f.why;
