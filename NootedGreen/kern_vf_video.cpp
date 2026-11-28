@@ -230,6 +230,7 @@ namespace {
 	// debug.ngicl_peek: in {u64 va, u32 ctx} -> out 4096 bytes at va in that
 	// context's PPGTT (root recorded at its last submission).
 	struct { uint32_t id; uint64_t root; } gIclRoots[256];
+	uint64_t gIclDumpRoot = 0; // last context root of debug.ngicl_dumpproc (peek ctx 0)
 	int iclPeekSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
 		struct { uint64_t va; uint32_t ctx, pad; } in {};
 		if (!req->newptr || req->newlen != sizeof(in))
@@ -238,10 +239,11 @@ namespace {
 		if (err)
 			return err;
 		const auto &slot = gIclRoots[in.ctx % 256];
-		if (slot.id != in.ctx || !slot.root)
+		const uint64_t root = in.ctx ? (slot.id == in.ctx ? slot.root : 0) : gIclDumpRoot;
+		if (!root)
 			return ENOENT;
 		static uint32_t page[1024];
-		if (!vfPpgttRead(slot.root, in.va, page, 1024))
+		if (!vfPpgttRead(root, in.va, page, 1024))
 			return EFAULT;
 		return SYSCTL_OUT(req, page, sizeof(page));
 	}
@@ -837,7 +839,16 @@ namespace {
 				} else if ((dw & 0xFFFFFF00) == 0x11000000) {
 					// MI_LOAD_REGISTER_IMM: Gen11 tuning registers (GT_MODE,
 					// L3CNTLREG, ...); the prologue programs the Gen12 ones.
-					if (!noop(k, cl))
+					// Command streamer arithmetic is kept (same on Gen12): GPRs,
+					// MI_PREDICATE, 3DPRIM indirect draw and GPGPU dispatch
+					// dimensions (mesh emulation computes its draw with MI_MATH).
+					bool csMath = !(dw & (1U << 19));
+					for (uint32_t q = k + 1; csMath && q + 1 < k + cl; q += 2) {
+						const uint32_t reg = batch[q] & 0x7FFFFC;
+						csMath = (reg >= 0x2600 && reg < 0x2680) || (reg >= 0x2400 && reg < 0x2420) ||
+						         (reg >= 0x2420 && reg < 0x244C) || (reg >= 0x2500 && reg < 0x250C);
+					}
+					if (!csMath && !noop(k, cl))
 						return false;
 				} else if (dw == 0x78130002 && checkKernelArgument("-ngiclderef")) {
 					// 3DSTATE_SF: Gen12 Deref Block Size (dw2 bits 30:29) is 0
@@ -903,6 +914,24 @@ namespace {
 					}
 					if (surfaceBase)
 						fixPitch(idd[4] & 0xFFE0, 0x7105);
+					// Shared local memory of at least 8 bytes per lane: the mesh
+					// emulation's second prefix-sum pass has all 512 lanes write an
+					// 8-byte slot into a 1 KB allocation; Gen11 dropped the writes
+					// past the end, Gen12 wraps them over the live entries (zero
+					// scan, draw with no vertices).
+					if ((idd[6] >> 16) & 0x1F) {
+						const uint32_t lanes = (idd[6] & 0x3FF) * (8U << ((batch[k + 4] >> 30) & 3));
+						uint32_t enc = (idd[6] >> 16) & 0x1F, want = enc;
+						while (want < 7 && (512U << want) < lanes * 8)
+							want++;
+						if (want != enc) {
+							const uint32_t dw6 = (idd[6] & ~(0x1FU << 16)) | (want << 16);
+							vfPpgttWrite(root, dynamicBase + iddStart + (batch[k + 1] & 0x3F) * 32 + 24, &dw6, 1);
+							static uint32_t slmLogs = 0;
+							if (slmLogs++ < 8)
+								SYSLOG("ngreen", "ICLSLM: ksp %x %u lanes: SLM %u -> %u", idd[0], lanes, enc, want);
+						}
+					}
 					if (dumpState && surfaceBase) {
 						uint32_t bt[8] {};
 						SYSLOG("ngreen", "ICLSTATE: +%x walker idd %08x %08x %08x %08x %08x %08x %08x %08x", k * 4, idd[0], idd[1], idd[2],
@@ -1168,6 +1197,8 @@ void vfIclDryRun(uint32_t id, uint64_t root, volatile uint32_t *ring, uint32_t r
 			if (gIclDumpProc[0])
 				proc_selfname(self, sizeof(self));
 			bool wanted = gIclDumpProc[0] && !strncmp(self, gIclDumpProc, sizeof(self));
+			if (wanted)
+				gIclDumpRoot = root;
 			if (wanted && gIclDumpBoot) {
 				if (gIclDumpBoot == 1)
 					gIclDumpProc[0] = 0;

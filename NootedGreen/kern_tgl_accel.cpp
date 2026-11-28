@@ -493,6 +493,36 @@ static void vfIclTokLog(const char *what, uint8_t *info, uint8_t before) {
 	SYSLOG("ngreen", "ICLTOK: %s at +%lx type %u ok %u->%u cmd %08x %08x %08x", what, cmd && start ? static_cast<long>(cmd - start) * 4 : -1L,
 	       *reinterpret_cast<uint16_t *>(info + 0x22), before, info[0x3c], cmd ? cmd[0] : 0, cmd ? cmd[1] : 0, cmd ? cmd[2] : 0);
 }
+// IGAccelFIFOChannel::submitBuffer appends MI_BATCH_BUFFER_END only when the
+// descriptor asks for it (+0x68 bit 0); +0x20 CPU address, +0x30 dwords.
+static uint64_t vfIclSubmitBuffer(void *channel, uint8_t *desc, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
+	if (desc && vfIclDumpWanted()) {
+		auto *cpu = *reinterpret_cast<uint32_t **>(desc + 0x20);
+		const uint32_t len = *reinterpret_cast<uint32_t *>(desc + 0x30);
+		SYSLOG("ngreen", "ICLSEG: submit len=%u dwords flags=%x end %08x %08x last %08x", len, desc[0x68], cpu && len ? cpu[len] : 0,
+		       cpu && len ? cpu[len + 1] : 0, cpu && len ? cpu[len - 1] : 0);
+	}
+	// Mesh emulation submits its compute segment without BB_END: it ends in
+	// NOOP padding and falls through into the next segment, whose kernel
+	// tokens are not processed yet (template state), so the gate refuses it.
+	// That next segment has its own ring entry; end this one in its padding.
+	if (desc && !(desc[0x68] & 1)) {
+		auto *cpu = *reinterpret_cast<uint32_t **>(desc + 0x20);
+		const uint32_t len = *reinterpret_cast<uint32_t *>(desc + 0x30);
+		bool pad = cpu && len >= 32 && cpu[len];
+		for (uint32_t k = len - 16; pad && k < len; k++)
+			pad = !cpu[k];
+		if (pad) {
+			cpu[len - 1] = 0x05000000;
+			__asm__ volatile("clflush (%0)\n\tmfence" :: "r"(&cpu[len - 1]) : "memory");
+			static uint32_t logs = 0;
+			if (logs++ < 8)
+				SYSLOG("ngreen", "ICLSEG: segment of %u dwords falls through (next %08x): ended in its padding", len, cpu[len]);
+		}
+	}
+	return vfSubmitProbe<1>(channel, reinterpret_cast<uint64_t>(desc), c, d, e, f);
+}
+
 static void vfIclTokAny(void *ctx, uint8_t *info) {
 	if (vfIclDumpWanted()) {
 		auto *t = *reinterpret_cast<uint16_t **>(info + 0x18);
@@ -2154,7 +2184,9 @@ bool TglAccel::processKext(KernelPatcher &patcher, size_t index, mach_vm_address
 				ngKext == NGKext::ICL ?
 					KernelPatcher::RouteRequest {"__ZN19IGAccelCommandQueue20processCommandBufferEjj", vfIclProcessCommandBuffer, gOrgIclProcessCB} :
 					KernelPatcher::RouteRequest {"__ZN19IGAccelCommandQueue20processCommandBufferEjj", vfSubmitProbe<0>, gVfSubmitProbeOrg[0]},
-				{"__ZN18IGAccelFIFOChannel12submitBufferEP24IOAccelCommandDescriptor", vfSubmitProbe<1>, gVfSubmitProbeOrg[1]},
+				ngKext == NGKext::ICL ?
+					KernelPatcher::RouteRequest {"__ZN18IGAccelFIFOChannel12submitBufferEP24IOAccelCommandDescriptor", vfIclSubmitBuffer, gVfSubmitProbeOrg[1]} :
+					KernelPatcher::RouteRequest {"__ZN18IGAccelFIFOChannel12submitBufferEP24IOAccelCommandDescriptor", vfSubmitProbe<1>, gVfSubmitProbeOrg[1]},
 				{"__ZN19IGAccelCommandQueue19endCoalescedSegmentEv", vfSubmitProbe<2>, gVfSubmitProbeOrg[2]},
 			};
 			SYSLOG("ngreen", "V354: submit probes routed %d", ngRouteMultiple(patcher, index, submitProbes, address, size));
