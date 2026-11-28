@@ -20,6 +20,7 @@ Working on macOS Tahoe 26.7 (`25G229`) and 26.7.2 (`25G332`):
   time. The TGL stack provides Metal 2 only.
 - OpenGL (hardware) and OpenCL through the ICL GL front bundle
 - Tessellation, MSAA and Metal GPU timestamps/counters (ICL stack)
+- Metal binary archives (build, serialize, reload without recompiling)
 - H.264 hardware decode and encode through VideoToolbox
 - HEVC hardware decode (Main and Main 10) and encode (Main and Main 10,
   I/P frames; no B frames) through VideoToolbox

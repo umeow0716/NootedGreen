@@ -9,6 +9,7 @@
 #include "ng_g11to12.hpp"
 #include <algorithm>
 #include <dlfcn.h>
+#include <objc/message.h>
 #include <objc/runtime.h>
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
@@ -463,6 +464,107 @@ void ngParsePlist(id self, SEL sel) {
 	setDeviceSwitch(self, "bHizDisable");
 }
 
+// The driver keys binary archives on subType 0x110000 + 0x800/0x600 + revision
+// and on "INTEL_ICL_<cfg>_<revision>", and passes the revision to the compiler.
+// libGPUCompilerImpl only knows revision 7 (the shipping ICL stepping), so the
+// VF's revision fails every archive with "cannot find info about 'unknown'
+// arch". The revision is byte 0 of the hwInfo the driver fetches with
+// IOConnectCallStructMethod(selector 0x18, 0x288 bytes); report 7 to Apple's
+// Metal driver only. The kernel driver's stepping workarounds are untouched.
+constexpr uint32_t kHwInfoSelector = 0x18, kArchiveRevision = 7;
+constexpr size_t kHwInfoSize = 0x288;
+using StructMethod = kern_return_t (*)(mach_port_t, uint32_t, const void *, size_t, void *, size_t *);
+StructMethod gStructMethod;
+uintptr_t gAppleText, gAppleTextEnd;
+
+kern_return_t ngStructMethod(mach_port_t conn, uint32_t sel, const void *in, size_t inSize, void *out, size_t *outSize) {
+	const kern_return_t kr = gStructMethod(conn, sel, in, inSize, out, outSize);
+	const auto caller = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+	if (!kr && sel == kHwInfoSelector && out && outSize && *outSize == kHwInfoSize &&
+		caller >= gAppleText && caller < gAppleTextEnd) {
+		auto *rev = static_cast<uint8_t *>(out);
+		if (*rev != kArchiveRevision) {
+			os_log(gLog, "ngmtl: hwInfo revision %u -> %u (binary archives)", *rev, kArchiveRevision);
+			*rev = kArchiveRevision;
+		}
+	}
+	return kr;
+}
+
+void hookHwInfoRevision(void *apple) {
+	Dl_info info {};
+	void *structMethod = dlsym(RTLD_DEFAULT, "IOConnectCallStructMethod");
+	void *anchor = dlsym(apple, kDecodeSymbol);
+	if (!structMethod || !anchor || !dladdr(anchor, &info)) {
+		os_log_error(gLog, "ngmtl: hwInfo hook anchors missing; binary archives fail");
+		return;
+	}
+	auto *mh = static_cast<const mach_header_64 *>(info.dli_fbase);
+	unsigned long textSize = 0, stubsSize = 0;
+	auto *text = getsectiondata(mh, "__TEXT", "__text", &textSize);
+	auto *stubs = getsectiondata(mh, "__TEXT", "__stubs", &stubsSize);
+	if (!text || !stubs) {
+		os_log_error(gLog, "ngmtl: Apple's driver sections missing; binary archives fail");
+		return;
+	}
+	gAppleText = reinterpret_cast<uintptr_t>(text);
+	gAppleTextEnd = gAppleText + textSize;
+	for (unsigned long i = 0; i + 6 <= stubsSize; i += 6) {
+		if (stubs[i] != 0xFF || stubs[i + 1] != 0x25)
+			continue;
+		int32_t rel;
+		memcpy(&rel, stubs + i + 2, 4);
+		auto **slot = reinterpret_cast<void **>(stubs + i + 6 + rel);
+		if (*slot != structMethod)
+			continue;
+		mach_vm_address_t region = reinterpret_cast<mach_vm_address_t>(slot);
+		mach_vm_size_t regionSize = 0;
+		vm_region_basic_info_data_64_t basic {};
+		mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+		mach_port_t object = MACH_PORT_NULL;
+		if (mach_vm_region(mach_task_self(), &region, &regionSize, VM_REGION_BASIC_INFO_64,
+			reinterpret_cast<vm_region_info_t>(&basic), &count, &object))
+			basic.protection = VM_PROT_READ;
+		const mach_vm_address_t page = reinterpret_cast<mach_vm_address_t>(slot) & ~mach_vm_address_t(0xFFF);
+		if (mach_vm_protect(mach_task_self(), page, 0x1000, 0, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY)) {
+			os_log_error(gLog, "ngmtl: cannot unprotect IOConnectCallStructMethod slot; binary archives fail");
+			return;
+		}
+		gStructMethod = reinterpret_cast<StructMethod>(structMethod);
+		*slot = reinterpret_cast<void *>(&ngStructMethod);
+		mach_vm_protect(mach_task_self(), page, 0x1000, 0, basic.protection);
+		return;
+	}
+	os_log_error(gLog, "ngmtl: IOConnectCallStructMethod stub missing; binary archives fail");
+}
+
+// Apple's ICL driver only accepts archive slices built for deployment targets
+// 13-15 (its last updated releases), so on 26 every serialized archive misses
+// and recompiles. A slice whose compiler plugin version equals the running
+// driver's came from this exact compiler; accept it.
+IMP gOrigSliceCompatible;
+
+BOOL ngSliceCompatible(id self, SEL sel, uint32_t target, uint32_t platform, uint32_t sdk, uint32_t plugin) {
+	if (reinterpret_cast<BOOL (*)(id, SEL, uint32_t, uint32_t, uint32_t, uint32_t)>(gOrigSliceCompatible)(self, sel, target, platform, sdk, plugin))
+		return YES;
+	Ivar archIvar = class_getInstanceVariable(object_getClass(self), "_targetDeviceArchitecture");
+	id arch = archIvar ? object_getIvar(self, archIvar) : nil;
+	if (!arch || ![arch respondsToSelector:sel_registerName("driverVersion")])
+		return NO;
+	const auto driver = static_cast<uint32_t>(reinterpret_cast<uint64_t (*)(id, SEL)>(objc_msgSend)(arch, sel_registerName("driverVersion")));
+	return platform == 1 && plugin && plugin == driver;
+}
+
+void hookSliceCompatible() {
+	Class cls = objc_getClass("MTLIGAccelDevice");
+	Method m = cls ? class_getInstanceMethod(cls, sel_registerName("isVendorSliceCompatibleWithDeploymentTarget:platform:sdkVersion:compilerPluginVersion:")) : nullptr;
+	if (!m) {
+		os_log_error(gLog, "ngmtl: vendor slice check missing; serialized archives recompile");
+		return;
+	}
+	gOrigSliceCompatible = method_setImplementation(m, reinterpret_cast<IMP>(ngSliceCompatible));
+}
+
 void hookDeviceSwitches() {
 	Class cls = objc_getClass("MTLIGAccelDevice");
 	Method m = cls ? class_getInstanceMethod(cls, sel_registerName("parsePropertyListFile")) : nullptr;
@@ -625,6 +727,8 @@ __attribute__((constructor)) static void ngmtlInit() {
 		return;
 	}
 	hookDeviceSwitches();
+	hookHwInfoRevision(apple);
+	hookSliceCompatible();
 	hookSurfaceStates();
 	auto *target = static_cast<uint8_t *>(dlsym(apple, kDecodeSymbol));
 	if (!target || memcmp(target, kPrologue, sizeof(kPrologue))) {
