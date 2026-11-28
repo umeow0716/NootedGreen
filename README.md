@@ -1,7 +1,9 @@
 # NootedGreen
 
-Lilu plugin that runs Apple's Tiger Lake graphics driver on an Intel Xe-LP
-SR-IOV virtual function inside a macOS Tahoe virtual machine.
+Lilu plugin that runs Apple's graphics drivers on an Intel Xe-LP SR-IOV
+virtual function inside a macOS Tahoe virtual machine. The default stack is
+Tahoe's own Ice Lake driver (Metal 3), translated for the Gen12 GPU; the older
+Tiger Lake donor stack (Metal 2) remains as an experimental option.
 
 This fork targets one setup: a Raptor Lake-P iGPU (i7-13620H, `8086:a7a8`)
 whose VF is passed to a QEMU/KVM guest by a Linux host running
@@ -12,15 +14,21 @@ GPUs may work but have not been tried.
 
 Working on macOS Tahoe 26.7 (`25G229`) and 26.7.2 (`25G332`):
 
-- Metal (WindowServer compositing, Metal apps)
+- Metal 3 with the ICL stack (`-ngicl`): WindowServer compositing, Metal apps,
+  mesh shaders, ray tracing, indirect dispatch, argument buffers tier 2.
+  Gen11 kernels and commands are translated to Gen12 at compile and submit
+  time. The TGL stack provides Metal 2 only.
+- OpenGL (hardware) through the ICL GL front bundle
 - H.264 hardware decode and encode through VideoToolbox
 - HEVC hardware decode (Main, 8-bit) and encode (Main, I/P frames; no B
   frames) through VideoToolbox
 - VP9 hardware decode (profiles 0 and 2, up to 4096 wide)
 - Looking Glass output at 1920x1080 144 Hz (separate `lg-macos` project)
+- Safari decodes H.264 and HEVC on the GPU (same VideoToolbox front)
 
 Known issues:
 
+- Metal GPU timestamps (`GPUStartTime`/`GPUEndTime`) read 0 (both stacks).
 - The first decoded frame after boot can come out black.
 - Only macOS Tahoe is supported. On a minor update the kext checks the
   IOAcceleratorFamily2 layout it depends on and boots without acceleration if it
@@ -31,8 +39,11 @@ Known issues:
 
 - macOS Tahoe (tested `25G229`, `25G332`)
 - [Lilu](https://github.com/acidanthera/Lilu) 1.7.2 or newer
-- Tiger Lake kexts and user-space bundles from an older macOS release, installed
-  in `/Library/Extensions` (not included):
+- ICL stack: nothing beyond macOS itself for Metal and OpenGL (the ICL kext and
+  bundles ship with Tahoe). Video needs the Tiger Lake VA driver binary below,
+  which `tools/ngva` patches.
+- TGL stack (experimental): Tiger Lake kexts and user-space bundles from an
+  older macOS release, installed in `/Library/Extensions` (not included):
   `AppleIntelTGLGraphics.kext`, `AppleIntelTGLGraphicsMTLDriver.bundle`,
   `AppleIntelTGLGraphicsGLDriver.bundle`, `AppleIntelTGLGraphicsVADriver.bundle`,
   `AppleIntelTGLGraphicsVAME.bundle`, `AppleIntelGraphicsShared.bundle`
@@ -44,7 +55,10 @@ Known issues:
 
 User-space pieces built from this repo:
 
-- `NGShim`: replaces `impostor.dylib` in the TGL Metal driver bundle
+- `tools/iclmtl`: Metal and OpenGL front bundles for the ICL stack
+  (`NootedGreenICLMTLDriver`, `NootedGreenICLGLDriver` in `/Library/GPUBundles`;
+  `build.sh` on the guest).
+- `NGShim` (TGL stack): replaces `impostor.dylib` in the TGL Metal driver bundle
   (`NGShim/install.sh`).
 - `tools/ngva`: VideoToolbox front end plus patched TGL VA driver, installed as
   `/Library/GPUBundles/NootedGreenTGLMediaAdapter.bundle` (`tools/ngva/install.sh [donor VA driver binary]`).
@@ -58,7 +72,13 @@ collection without it) and rebuild the collection with `kmutil create`.
 
 ## Boot args
 
-Typical set:
+ICL stack (default):
+
+```
+-ngicl ngreenSched=4 -ngreenmediaadapter
+```
+
+TGL stack (experimental, Metal 2):
 
 ```
 -ngreentglgfx ngreenSched=4 -ngreenmediaadapter -ngtglearly
@@ -66,6 +86,8 @@ Typical set:
 
 | Arg | Purpose |
 |---|---|
+| `-ngicl` | Drive Tahoe's ICL accelerator (Metal 3) with the Gen11->Gen12 translation, the Metal/GL front bundles and video. |
+| `-ngiclnomedia` | ICL stack: no video engines (VideoToolbox falls back to software). |
 | `-ngreentglgfx` | Load the TGL accelerator kext without the framebuffer (the VF has no display engine). |
 | `ngreenSched=N` | Scheduler type. A VF always uses `4`. |
 | `-ngreenmediaadapter` | Point VideoToolbox at `NootedGreenTGLMediaAdapter.bundle`. Also enables HEVC decode/encode and VP9 decode. |
