@@ -359,7 +359,7 @@ void TglAccel::init() {
 		SYSLOG("ngreen", "TglAccel::init: ICL kext target");
 		lilu.onKextLoadForce(&kextICLFB);
 		lilu.onKextLoadForce(&kextICLHW);
-		if (checkKernelArgument("-ngiclgo")) {
+		if (ngIclArg("-ngiclgo")) {
 			lilu.onKextLoadForce(&kextIOAcceleratorFamily2);
 			lilu.onKextLoadForce(&kextIOPCIFamily);
 		}
@@ -789,7 +789,7 @@ bool TglAccel::processKext(KernelPatcher &patcher, size_t index, mach_vm_address
 			return true;
 		// Until the ICL UMD emits Gen12 work (migration phase 2), keep user space
 		// off the ICL accelerator; -ngicluser lifts this.
-		if (ngKext == NGKext::ICL && !checkKernelArgument("-ngicluser")) {
+		if (ngKext == NGKext::ICL && !ngIclArg("-ngicluser")) {
 			KernelPatcher::RouteRequest noUser {"__ZN22IOGraphicsAccelerator213newUserClientEP4taskPvjPP12IOUserClient",
 				vfRejectUserClient, gOrgNewUserClient};
 			PANIC_COND(!patcher.routeMultiple(index, &noUser, 1, address, size), "ngreen",
@@ -934,7 +934,7 @@ bool TglAccel::processKext(KernelPatcher &patcher, size_t index, mach_vm_address
 
 	if (index == kextICLFB.loadIndex)
 		return processIclFramebuffer(patcher, index, address, size);
-	if (index == kextICLHW.loadIndex && !checkKernelArgument("-ngiclgo"))
+	if (index == kextICLHW.loadIndex && !ngIclArg("-ngiclgo"))
 		return processIclAccelerator(patcher, index, address, size);
 
 	const bool physicalFramebuffer = index == kextG11FBT.loadIndex ||
@@ -3159,14 +3159,14 @@ bool TglAccel::start(void *that, void *provider)
 		// Phase 2: Metal loads the NootedGreen front bundle
 		// (/Library/GPUBundles), which wraps Apple's ICL driver and translates
 		// its Gen11 kernels for Gen12.
-		if (checkKernelArgument("-ngiclfront")) {
+		if (ngIclArg("-ngiclfront")) {
 			service->setProperty("MetalPluginName", "NootedGreenICLMTLDriver");
 			SYSLOG("ngreen", "ICL: MetalPluginName -> NootedGreenICLMTLDriver");
 		}
 		// Apple's ICL GL driver compiles Gen11 shaders the gate cannot run
 		// (no GL translator yet): without a GL bundle, OpenGL uses Apple's
 		// software renderer, which is correct. -ngiclgl keeps the bundle.
-		if (checkKernelArgument("-ngiclglfront")) {
+		if (ngIclArg("-ngiclglfront")) {
 			// GL front bundle (/Library/GPUBundles): wraps Apple's ICL GL driver
 			// and translates its compiled shaders.
 			service->setProperty("IOGLBundleName", "NootedGreenICLGLDriver");

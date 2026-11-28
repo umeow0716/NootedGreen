@@ -1186,7 +1186,7 @@ void vfIclDryRun(uint32_t id, uint64_t root, volatile uint32_t *ring, uint32_t r
 	static uint32_t dumped = 0, dropped = 0;
 	static constexpr uint32_t kBatchWords = 65536; // 256 KiB
 	static uint32_t batch[kBatchWords];
-	const bool patch = checkKernelArgument("-ngiclpatch");
+	const bool patch = ngIclArg("-ngiclpatch");
 	static uint32_t ringDumps = 0;
 	if (ringDumps < 6) {
 		ringDumps++;

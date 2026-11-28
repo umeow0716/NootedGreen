@@ -1959,7 +1959,7 @@ bool TglAccel::vfSubmitWorkItem(void *that, unsigned int legacyContextId,
 	vfSlowMark("pregate");
 	static int iclDry = -1, iclProbe = -1;
 	if (iclDry < 0) {
-		iclDry = checkKernelArgument("-ngicldry");
+		iclDry = ngIclArg("-ngicldry");
 		iclProbe = checkKernelArgument("-ngiclprobe");
 	}
 	if (ngKext == NGKext::ICL && gVfContexts[slot].contextBacking && !(iclMedia && videoEngine) &&

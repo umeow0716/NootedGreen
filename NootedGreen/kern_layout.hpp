@@ -16,6 +16,11 @@ enum class NGKext : uint8_t {
 
 extern NGKext ngKext;
 
+// -ngicl selects the complete ICL stack: every stage flag of the bring-up
+// (-ngicluser, -ngiclgo, -ngicldry, -ngiclpatch, -ngiclfront, -ngiclglfront,
+// -ngiclfuture) is implied; alone they keep their old meaning.
+bool ngIclArg(const char *name);
+
 namespace NGLayoutClass {
 	enum : uint16_t {
 #define NG_LAYOUT_CLASSES

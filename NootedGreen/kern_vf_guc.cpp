@@ -1761,7 +1761,7 @@ void vfRedirectStamps(uint32_t id, volatile uint32_t *ring, uint32_t ringSize, u
 			// drops such waits in GL contexts (Metal's must keep their order).
 			static int dropFuture = -1;
 			if (dropFuture < 0)
-				dropFuture = checkKernelArgument("-ngiclfuture");
+				dropFuture = ngIclArg("-ngiclfuture");
 			bool future = false;
 			if (!found && dropFuture && entry.iclGlLrca && entry.iclGlLrca == entry.lrcaPage) {
 				future = true;
