@@ -1957,8 +1957,13 @@ bool TglAccel::vfSubmitWorkItem(void *that, unsigned int legacyContextId,
 		iclMedia = !checkKernelArgument("-ngiclnomedia");
 	const bool videoEngine = gVfContexts[slot].engineClass == 1 || gVfContexts[slot].engineClass == 2;
 	vfSlowMark("pregate");
+	static int iclDry = -1, iclProbe = -1;
+	if (iclDry < 0) {
+		iclDry = checkKernelArgument("-ngicldry");
+		iclProbe = checkKernelArgument("-ngiclprobe");
+	}
 	if (ngKext == NGKext::ICL && gVfContexts[slot].contextBacking && !(iclMedia && videoEngine) &&
-	    checkKernelArgument("-ngicldry")) {
+	    iclDry) {
 		auto getter = reinterpret_cast<uint8_t *(*)(void *)>(callback->vfSharedMappedBufferGetVirtualAddress);
 		auto *image = getter(gVfContexts[slot].contextBacking);
 		auto *regs = image ? reinterpret_cast<volatile uint32_t *>(image + 0x1000) : nullptr;
@@ -1983,7 +1988,7 @@ bool TglAccel::vfSubmitWorkItem(void *that, unsigned int legacyContextId,
 		                 ringSize, previousRingTail, ringTail, getter,
 		                 reinterpret_cast<uint64_t (*)(void *)>(callback->vfMappedBufferGetGPUVirtualAddress));
 		vfSlowMark("stamps");
-		if (ngKext == NGKext::ICL && static_cast<uint32_t>(hwCsType) == 0 && checkKernelArgument("-ngiclprobe")) {
+		if (ngKext == NGKext::ICL && static_cast<uint32_t>(hwCsType) == 0 && iclProbe) {
 			// Debug: unmapped addresses in a new render context's first batches.
 			auto *img = gVfContexts[slot].contextBacking ? getter(gVfContexts[slot].contextBacking) : nullptr;
 			auto *regs = img ? reinterpret_cast<volatile uint32_t *>(img + 0x1000) : nullptr;
@@ -2002,7 +2007,7 @@ bool TglAccel::vfSubmitWorkItem(void *that, unsigned int legacyContextId,
 						       static_cast<unsigned long long>(va));
 				}
 		}
-		if (gVfCatContext != ~0U && gVfCatContext < gVfContextCapacity && checkKernelArgument("-ngiclprobe")) {
+		if (gVfCatContext != ~0U && gVfCatContext < gVfContextCapacity && iclProbe) {
 			// Debug: after a CAT, probe the faulting context's whole ring now
 			// (an address unmapped since its submission means early completion).
 			const uint32_t cat = gVfCatContext;

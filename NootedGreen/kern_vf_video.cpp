@@ -163,13 +163,22 @@ void vfWakeVideoBatch(uint64_t root, volatile uint32_t *ring, uint32_t ringSize,
 		const uint64_t leaf = vfPpgttLeaf(root, bb);
 		if (!leaf || (bb & 0xFFF) > 0xFEC)
 			continue;
-		auto *desc = IOMemoryDescriptor::withPhysicalAddress(leaf & 0x7FFFFFF000ULL, PAGE_SIZE, kIODirectionInOut);
-		auto *map = desc ? desc->createMappingInTask(kernel_task, 0, kIOMapAnywhere) : nullptr;
-		if (map) {
-			auto *b = reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress() + (bb & 0xFFF));
+		IOMemoryDescriptor *desc = nullptr;
+		IOMemoryMap *map = nullptr;
+		auto *page = vfPhysPage(leaf & 0x7FFFFFF000ULL);
+		if (!page) {
+			desc = IOMemoryDescriptor::withPhysicalAddress(leaf & 0x7FFFFFF000ULL, PAGE_SIZE, kIODirectionInOut);
+			map = desc ? desc->createMappingInTask(kernel_task, 0, kIOMapAnywhere) : nullptr;
+			page = map ? reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress()) : nullptr;
+		}
+		if (page) {
+			auto *b = reinterpret_cast<volatile uint32_t *>(page + (bb & 0xFFF));
 			static uint32_t dumpedBatches = 0;
+			static int vaDumpArg = -1; // no guarded statics in the kext
+			if (vaDumpArg < 0)
+				vaDumpArg = checkKernelArgument("-ngvadump");
 			const bool dumpNow = gVaDump > 0 && b[5] != 0x05000000 && gVaDump--;
-			if (dumpNow || (checkKernelArgument("-ngvadump") && b[5] != 0x05000000 && dumpedBatches++ < 3))
+			if (dumpNow || (vaDumpArg && b[5] != 0x05000000 && dumpedBatches++ < 3))
 				for (uint32_t k = 0; k + 7 < (PAGE_SIZE - (bb & 0xFFF)) / 4 && k < 1024; k += 8) {
 					SYSLOG("ngreen", "V299: batch %llx +%03x: %08x %08x %08x %08x %08x %08x %08x %08x", static_cast<unsigned long long>(bb),
 					       k * 4, b[k], b[k + 1], b[k + 2], b[k + 3], b[k + 4], b[k + 5], b[k + 6], b[k + 7]);
@@ -233,8 +242,8 @@ void vfWakeVideoBatch(uint64_t root, volatile uint32_t *ring, uint32_t ringSize,
 					break;
 				}
 			}
-			map->release();
 		}
+		OSSafeReleaseNULL(map);
 		OSSafeReleaseNULL(desc);
 	}
 }
