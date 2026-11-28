@@ -12,6 +12,8 @@
 #include <objc/runtime.h>
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
+#include <mach-o/dyld.h>
+#include <mach-o/getsect.h>
 #include <os/log.h>
 #include <pthread.h>
 #include <cstring>
@@ -526,8 +528,97 @@ void hookSurfaceStates() {
 }
 } // namespace
 
+// MPS picks its Intel device class by CPUID.7:EBX.SGX: Ice Lake has SGX, but the
+// VM's host CPU (11th gen) does not, and MPS then takes a class whose NDArray
+// matmul encodes through an MPSMatrixMultiplication it never creates (MPSGraph
+// matmul and MPSNDArrayMatrixMultiplication wrote nothing). Take the SGX branch.
+namespace {
+void classifyMpsDevice(const mach_header *, intptr_t) {
+	auto *fn = static_cast<uint8_t *>(dlsym(RTLD_DEFAULT, "_ZN9MPSDevice12GetMPSDeviceEPU19objcproto9MTLDevice11objc_object"));
+	uint8_t *at = nullptr;
+	for (size_t i = 0; fn && i + 2 < 0x1800 && !at; i++)
+		if (fn[i] == 0x0f && fn[i + 1] == 0xa2) // cpuid
+			for (size_t j = i + 2; j < i + 0x30; j++)
+				if (!memcmp(fn + j, "\xf6\xc3\x04\x0f\x85", 5)) { // testb $4,%bl; jne rel32
+					at = fn + j + 3;
+					break;
+				}
+	if (!at) {
+		os_log_error(gLog, "ngmtl: MPS device class check not found; NDArray matmul may not run");
+		return;
+	}
+	const mach_vm_address_t page = reinterpret_cast<mach_vm_address_t>(at) & ~0xFFFULL;
+	if (mach_vm_protect(mach_task_self(), page, 0x2000, 0, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY))
+		return;
+	at[0] = 0x90; // nop; jmp rel32 (same displacement, one byte later)
+	at[1] = 0xe9;
+	mach_vm_protect(mach_task_self(), page, 0x2000, 0, VM_PROT_READ | VM_PROT_EXECUTE);
+	os_log(gLog, "ngmtl: MPS uses the Ice Lake device class");
+}
+
+// Espresso (Core ML NeuralNetwork models, Vision) moves every network to the
+// CPU when kern.hv_vmm_present is set: "VM detected: Adjusted requested
+// context ... (eng=0 dev=-1)". The VM has a real GPU. Its two cached checks
+// (Espresso::hardware::is_virtual_machine, is_espresso_running_on_virtual_
+// apple_machine) are blocks: lea rdi,"kern.hv_vmm_present"; sysctlbyname;
+// test eax,eax; jne skip; mov eax,[rbp-4]; mov result,eax. Never store, and
+// clear a result stored before this bundle loaded. Only Espresso is changed;
+// the sysctl stays set for its ~50 other readers. Lilu's user patcher cannot
+// do this at exec: it reads the target from disk, and Espresso exists only in
+// the shared cache. A network created before the process first used Metal
+// therefore still runs on the CPU.
+void unflagEspressoVm(const mach_header *mh) {
+	unsigned long textSize = 0, strSize = 0;
+	auto *mh64 = reinterpret_cast<const mach_header_64 *>(mh);
+	auto *text = getsectiondata(mh64, "__TEXT", "__text", &textSize);
+	auto *strs = getsectiondata(mh64, "__TEXT", "__cstring", &strSize);
+	static const char kName[] = "kern.hv_vmm_present";
+	const uint8_t *name = nullptr;
+	for (unsigned long i = 0; strs && i + sizeof(kName) <= strSize && !name; i++)
+		if (!memcmp(strs + i, kName, sizeof(kName)) && (!i || !strs[i - 1]))
+			name = strs + i;
+	unsigned patched = 0;
+	for (unsigned long i = 0; name && i + 40 <= textSize; i++) {
+		uint8_t *p = text + i;
+		int32_t rel;
+		if (p[0] != 0x48 || p[1] != 0x8d || p[2] != 0x3d) // lea rdi,[rip+rel32]
+			continue;
+		memcpy(&rel, p + 3, 4);
+		if (p + 7 + rel != name)
+			continue;
+		// xor ecx,ecx; xor r8d,r8d; call; test eax,eax; jne; mov eax,[rbp-4]; mov [rip+rel32],eax
+		if (memcmp(p + 7, "\x31\xc9\x45\x31\xc0\xe8", 6) || memcmp(p + 17, "\x85\xc0\x75", 3) ||
+		    memcmp(p + 21, "\x8b\x45\xfc\x89\x05", 5))
+			continue;
+		memcpy(&rel, p + 26, 4);
+		*reinterpret_cast<int32_t *>(p + 30 + rel) = 0;
+		const mach_vm_address_t page = reinterpret_cast<mach_vm_address_t>(p + 19) & ~0xFFFULL;
+		if (mach_vm_protect(mach_task_self(), page, 0x2000, 0, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY))
+			continue;
+		p[19] = 0xeb; // jne -> jmp
+		mach_vm_protect(mach_task_self(), page, 0x2000, 0, VM_PROT_READ | VM_PROT_EXECUTE);
+		patched++;
+	}
+	if (patched != 2)
+		os_log_error(gLog, "ngmtl: Espresso VM checks patched %u/2", patched);
+	else
+		os_log(gLog, "ngmtl: Espresso keeps the GPU in the VM");
+}
+
+void imageAdded(const mach_header *mh, intptr_t slide) {
+	Dl_info info {};
+	if (!dladdr(mh, &info) || !info.dli_fname)
+		return;
+	if (strstr(info.dli_fname, "/MPSCore.framework/"))
+		classifyMpsDevice(mh, slide);
+	else if (strstr(info.dli_fname, "/Espresso.framework/"))
+		unflagEspressoVm(mh);
+}
+} // namespace
+
 __attribute__((constructor)) static void ngmtlInit() {
 	gLog = os_log_create("com.ngreen.iclmtl", "ngmtl");
+	_dyld_register_func_for_add_image(imageAdded);
 	void *apple = dlopen(kAppleDriver, RTLD_NOW | RTLD_GLOBAL);
 	if (!apple) {
 		os_log_error(gLog, "ngmtl: cannot load Apple's driver: %{public}s", dlerror());
