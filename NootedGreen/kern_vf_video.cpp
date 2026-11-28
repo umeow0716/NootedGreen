@@ -509,12 +509,10 @@ namespace {
 					for (int i = 0; i < 4; i++)
 						if (out[i] != batch[k + 1 + 2 * i] && !rewrite(k + 1 + 2 * i, out[i]))
 							return false;
-					if (n[1] || n[2]) {
-						static uint32_t logs;
-						if (logs++ < 4)
-							SYSLOG("ngreen", "ICLURB: %08x %08x %08x %08x -> %08x %08x %08x %08x", batch[k + 1], batch[k + 3], batch[k + 5],
-							       batch[k + 7], out[0], out[1], out[2], out[3]);
-					}
+					static uint32_t logs;
+					if (logs++ < 4)
+						SYSLOG("ngreen", "ICLURB: %08x %08x %08x %08x -> %08x %08x %08x %08x", batch[k + 1], batch[k + 3], batch[k + 5],
+						       batch[k + 7], out[0], out[1], out[2], out[3]);
 					return true;
 				}
 			}
@@ -899,12 +897,14 @@ namespace {
 						return false;
 				} else if (op == 0x7830 && cl == 2 && k + 8 <= len && batch[k + 2] >> 16 == 0x7831 &&
 				           batch[k + 4] >> 16 == 0x7832 && batch[k + 6] >> 16 == 0x7833 &&
-				           (batch[k + 2] & 0xFF) == 0 && (batch[k + 4] & 0xFF) == 0 && (batch[k + 6] & 0xFF) == 0) {
-					// 3DSTATE_URB_VS/HS/DS/GS together: Apple's ICL driver lays out a
-					// 512 KiB URB, the VF's L3 configuration gives 256 KiB. Clipping
-					// each stage left a tessellation draw's DS (placed after VS and
-					// HS) with no entries and the 3D pipeline hung; scale the active
-					// stages together instead (8 KiB starts, entries in 8s, minimums).
+				           (batch[k + 2] & 0xFF) == 0 && (batch[k + 4] & 0xFF) == 0 && (batch[k + 6] & 0xFF) == 0 &&
+				           ((batch[k + 3] | batch[k + 5]) & 0xFFFF)) {
+					// 3DSTATE_URB_VS/HS/DS/GS of a tessellation draw (HS or DS
+					// entries): Apple's ICL driver lays out a 512 KiB URB, the VF's L3
+					// configuration gives 256 KiB. Clipping each stage left the DS
+					// (placed after VS and HS) with no entries and the 3D pipeline
+					// hung; scale the active stages together instead (8 KiB starts,
+					// entries in 8s, minimums).
 					if (!urbGroup(k))
 						return false;
 					urbGroupEnd = k + 8;

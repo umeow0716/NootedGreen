@@ -99,7 +99,9 @@ void vfDumpResetContext(uint32_t id, mach_vm_address_t getterAddress) {
 			else if (!bb)
 				lastBefore = start;
 		}
-	if (!bb)
+	// Stopped at the jump to the GGTT prologue: its first CS stall waits for the
+	// previous batch's 3D work, so that batch is the one that hung.
+	if (!bb || (ring && ring[(head & 0x3FFFC) / 4] == 0x18800001 && lastBefore))
 		bb = lastBefore;
 	const uint64_t hungBatch = bb;
 	if (batchDumps >= 6)
