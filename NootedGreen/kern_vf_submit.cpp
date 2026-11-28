@@ -142,11 +142,13 @@ static void vfBuildRcsPrologue(uint32_t *b, bool gl = false, uint64_t readback =
 	// image keeps the host's value, and then reads the UMD's push constant
 	// offsets as absolute addresses: its draws write nothing (or hang) for
 	// the context's whole life. The register is context-saved.
-	// Apple's GL driver programs absolute push constant addresses
-	// (3DSTATE_CONSTANT_* buffer 0 = full GPU VA): offsets disabled for it.
+	// Apple's ICL GL and Metal drivers program absolute push constant
+	// addresses (3DSTATE_CONSTANT_* buffer 0 = full GPU VA): offsets disabled.
+	// (Read as offsets, a tessellation HS got zero constants: its "no patch
+	// index buffer" sentinel read 0 and every patch used patch 0's points.)
 	b[n++] = 0x11000001;
 	b[n++] = 0x20D8;
-	b[n++] = gl ? 0x00100010 : 0x00100000;
+	b[n++] = gl || ngKext == NGKext::ICL ? 0x00100010 : 0x00100000;
 	// COMMON_SLICE_CHICKEN3 (Wa_1409142259), FF_MODE2 (Wa_1608008084),
 	// ROW_CHICKEN2 (Wa_1606931601)
 	const uint32_t lri[] {0x11000005, 0x7304, 0x02000200, 0x6604, 0xE0040000, 0xE4F4, 0x40004000};

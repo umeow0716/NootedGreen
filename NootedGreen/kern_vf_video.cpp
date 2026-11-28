@@ -437,6 +437,12 @@ namespace {
 		};
 		Edit *edits;
 		uint32_t editCount = 0;
+		// Gen12 3DSTATE_TE has 5 dwords (Gen11: 4). An enabled TE takes the
+		// dword of the closest preceding MI_NOOP: the 3D state commands in
+		// between move back one dword (applied after all other edits).
+		uint32_t lastNoop = ~0U;
+		uint32_t teShift[4][2];
+		uint32_t teShiftCount = 0;
 
 		bool refuse(const char *why, uint32_t at) {
 			// Per-reason counts; log the 1st, 2nd, 4th, 8th, ... occurrence.
@@ -466,6 +472,53 @@ namespace {
 			edits[editCount++] = {at, count, {}, true};
 			noops++;
 			return true;
+		}
+		uint32_t urbGroupEnd = 0;
+		bool urbGroup(uint32_t k) {
+			constexpr uint32_t kUrbEnd = 256 * 1024, kMin[4] = {64, 8, 40, 8};
+			uint32_t size[4], n[4], start0 = (batch[k + 1] >> 25) * 8192;
+			uint64_t total = 0;
+			for (int i = 0; i < 4; i++) {
+				const uint32_t v = batch[k + 1 + 2 * i];
+				size[i] = (((v >> 16) & 0x1FF) + 1) * 64;
+				n[i] = v & 0xFFFF;
+				total += static_cast<uint64_t>(n[i]) * size[i];
+			}
+			if (start0 >= kUrbEnd)
+				start0 = 32 * 1024;
+			uint32_t out[4] {}, f = 1024; // scale in 1/1024
+			if (start0 + total > kUrbEnd)
+				f = static_cast<uint32_t>((static_cast<uint64_t>(kUrbEnd - start0) * 1024) / total);
+			for (int tries = 0; tries < 64; tries++, f = f * 15 / 16) {
+				uint32_t at = start0;
+				bool fits = true;
+				for (int i = 0; i < 4; i++) {
+					uint32_t m = n[i] ? static_cast<uint32_t>((static_cast<uint64_t>(n[i]) * f / 1024) & ~7ULL) : 0;
+					if (n[i] && m < kMin[i])
+						m = kMin[i] < n[i] ? kMin[i] : n[i];
+					at = (at + 8191) & ~8191U;
+					if (at + m * size[i] > kUrbEnd && m) {
+						fits = false;
+						break;
+					}
+					const uint32_t st = at < kUrbEnd ? at : kUrbEnd - 8192;
+					out[i] = (st / 8192) << 25 | (batch[k + 1 + 2 * i] & 0x01FF0000) | m;
+					at += m * size[i];
+				}
+				if (fits) {
+					for (int i = 0; i < 4; i++)
+						if (out[i] != batch[k + 1 + 2 * i] && !rewrite(k + 1 + 2 * i, out[i]))
+							return false;
+					if (n[1] || n[2]) {
+						static uint32_t logs;
+						if (logs++ < 4)
+							SYSLOG("ngreen", "ICLURB: %08x %08x %08x %08x -> %08x %08x %08x %08x", batch[k + 1], batch[k + 3], batch[k + 5],
+							       batch[k + 7], out[0], out[1], out[2], out[3]);
+					}
+					return true;
+				}
+			}
+			return refuse("URB layout does not fit 256 KiB", k);
 		}
 		uint32_t prev[2] = {~0U, ~0U}; // starts of the two previous commands
 		// Gen12 PIPE_CONTROL: dataport writes reach L3 only with HDC Pipeline
@@ -749,6 +802,10 @@ namespace {
 				const uint32_t dw = batch[k], cl = iclCommandLength(dw), op = dw >> 16;
 				if (!cl || k + cl > len)
 					return refuse("unparsable command", k);
+				if (!dw)
+					lastNoop = k;
+				else if ((dw >> 24) != 0x78 && (dw >> 24) != 0x79)
+					lastNoop = ~0U;
 				if (!renderEngine && (dw >> 29) != 0) {
 					// Copy engine: MI commands plus XY_FAST_COPY_BLT and XY_SRC_COPY_BLT,
 					// whose Gen9-12 encodings are unchanged (render compression is off).
@@ -840,7 +897,18 @@ namespace {
 				} else if (exp && (((exp & 4) && op == 0x7855) || ((exp & 8) && op == 0x7856))) {
 					if (!noop(k, cl))
 						return false;
-				} else if (op >= 0x7830 && op <= 0x7833 && cl == 2) {
+				} else if (op == 0x7830 && cl == 2 && k + 8 <= len && batch[k + 2] >> 16 == 0x7831 &&
+				           batch[k + 4] >> 16 == 0x7832 && batch[k + 6] >> 16 == 0x7833 &&
+				           (batch[k + 2] & 0xFF) == 0 && (batch[k + 4] & 0xFF) == 0 && (batch[k + 6] & 0xFF) == 0) {
+					// 3DSTATE_URB_VS/HS/DS/GS together: Apple's ICL driver lays out a
+					// 512 KiB URB, the VF's L3 configuration gives 256 KiB. Clipping
+					// each stage left a tessellation draw's DS (placed after VS and
+					// HS) with no entries and the 3D pipeline hung; scale the active
+					// stages together instead (8 KiB starts, entries in 8s, minimums).
+					if (!urbGroup(k))
+						return false;
+					urbGroupEnd = k + 8;
+				} else if (op >= 0x7830 && op <= 0x7833 && cl == 2 && k >= urbGroupEnd) {
 					// 3DSTATE_URB_VS/HS/DS/GS: Apple's ICL driver lays out a 512 KiB
 					// URB; the VF's L3 configuration gives 256 KiB, and entries past
 					// it corrupt VS inputs. Shrink each stage to fit.
@@ -1045,10 +1113,15 @@ namespace {
 					k += run;
 					continue;
 				} else if (op == 0x781C) { // TE: Gen12 has 5 dwords
-					if (batch[k + 1] & 1)
-						return refuse("tessellation enabled", k);
-					if (!noop(k, cl))
+					if (batch[k + 1] & 1) {
+						if (cl != 4 || lastNoop == ~0U || k - lastNoop > 192 || teShiftCount >= 4)
+							return refuse("tessellation enabled without room for Gen12 TE", k);
+						teShift[teShiftCount][0] = lastNoop;
+						teShift[teShiftCount++][1] = k;
+						lastNoop = ~0U;
+					} else if (!noop(k, cl)) {
 						return false;
+					}
 				} else if (op == 0x781F && cl == 6) {
 					// 3DSTATE_SBE: Apple's blit/clear paths leave Attribute Active
 					// Component Format at 0 (disabled); Gen12 then delivers no
@@ -1090,6 +1163,20 @@ namespace {
 			for (uint32_t i = 0; i < blockCount; i++)
 				if (!vfPpgttWrite(root, bb + blocks[i].at * 4ULL, blocks[i].value, blocks[i].count))
 					return false;
+			for (uint32_t i = 0; i < teShiftCount; i++) {
+				// [noop][cmds...][TE 4] -> [cmds...][TE 5], read back with edits applied.
+				const uint32_t from = teShift[i][0], te = teShift[i][1], n = te + 4 - (from + 1);
+				uint32_t region[200];
+				if (!vfPpgttRead(root, bb + (from + 1) * 4ULL, region, n))
+					return false;
+				const uint32_t *t = region + (te - from - 1);
+				uint32_t gen12[5] = {0x781C0003, t[1] & ~((1U << 19) | (1U << 20) | (3U << 22)), t[2], t[3], 0};
+				uint32_t out[201];
+				memcpy(out, region, (te - from - 1) * 4);
+				memcpy(out + (te - from - 1), gen12, sizeof(gen12));
+				if (!vfPpgttWrite(root, bb + from * 4ULL, out, n + 1))
+					return false;
+			}
 			return true;
 		}
 	};
