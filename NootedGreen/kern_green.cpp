@@ -260,6 +260,7 @@ void NGreen::init() {
 // before that starts the driver unpatched (no accelerator). Lilu's first kext
 // callback to us comes at activation, so wait for it.
 static volatile bool liluActive;
+void vfPhysInit(KernelPatcher &p);
 static KernelPatcher *gEarlyPatcher;
 
 static void loadTglEarly(void *, wait_result_t) {
@@ -278,6 +279,7 @@ static void loadTglEarly(void *, wait_result_t) {
 void NGreen::processPatcher(KernelPatcher &patcher) {
 	XeDataAccess::processKernel(patcher);
 	XeLV::processKernel(patcher);
+	vfPhysInit(patcher);
 
 	auto *devInfo = DeviceInfo::create();
 	PANIC_COND(!devInfo, "ngreen", "Failed to create DeviceInfo");

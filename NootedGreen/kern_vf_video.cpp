@@ -8,14 +8,44 @@
 // The leaf PTE of a GPU virtual address in a 4-level PPGTT (0 if unmapped).
 // V386: 1 GB / 2 MB entries (PS, bit 7) end the walk; the result is then the
 // 4 KB frame's address within the large page. chain gets each level's entry.
+// XNU's physical aperture (all of RAM mapped write-back): the gate reads page
+// tables and GPU state through it. Creating and tearing down an IOMemoryMap
+// per access cost ~11 ms per batch (TLB shootdown IPIs to every vCPU).
+static uint8_t *gVfPhysmap;
+static uint64_t gVfPhysmapSize;
+
+void vfPhysInit(KernelPatcher &p) {
+	auto *base = reinterpret_cast<uint64_t *>(p.solveSymbol(KernelPatcher::KernelID, "_physmap_base"));
+	p.clearError();
+	auto *max = reinterpret_cast<uint64_t *>(p.solveSymbol(KernelPatcher::KernelID, "_physmap_max"));
+	p.clearError();
+	if (base && max && *base && *max > *base) {
+		gVfPhysmap = reinterpret_cast<uint8_t *>(*base);
+		gVfPhysmapSize = *max - *base;
+	}
+	SYSLOG("ngreen", "VFPHYS: physmap %p size %llx", gVfPhysmap, static_cast<unsigned long long>(gVfPhysmapSize));
+}
+
+// A kernel pointer to a physical page, or null (then map it).
+static inline volatile uint8_t *vfPhysPage(uint64_t pa) {
+	if (!gVfPhysmap)
+		return nullptr;
+	return pa + PAGE_SIZE <= gVfPhysmapSize ? gVfPhysmap + (pa & ~0xFFFULL) : nullptr;
+}
+
 uint64_t vfPpgttLeaf(uint64_t root, uint64_t va, uint64_t *chain) {
 	uint64_t table = root & 0x7FFFFFF000ULL, entry = 0;
 	for (uint32_t level = 0; table && level < 4; level++) {
-		auto *desc = IOMemoryDescriptor::withPhysicalAddress(table, PAGE_SIZE, kIODirectionIn);
-		auto *map = desc ? desc->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapReadOnly) : nullptr;
-		entry = map ? reinterpret_cast<volatile uint64_t *>(map->getVirtualAddress())[(va >> (39 - 9 * level)) & 511] : 0;
-		OSSafeReleaseNULL(map);
-		OSSafeReleaseNULL(desc);
+		const uint32_t index = (va >> (39 - 9 * level)) & 511;
+		if (auto *page = vfPhysPage(table)) {
+			entry = reinterpret_cast<volatile uint64_t *>(page)[index];
+		} else {
+			auto *desc = IOMemoryDescriptor::withPhysicalAddress(table, PAGE_SIZE, kIODirectionIn);
+			auto *map = desc ? desc->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapReadOnly) : nullptr;
+			entry = map ? reinterpret_cast<volatile uint64_t *>(map->getVirtualAddress())[index] : 0;
+			OSSafeReleaseNULL(map);
+			OSSafeReleaseNULL(desc);
+		}
 		if (chain)
 			chain[level] = entry;
 		if (!(entry & 1))
@@ -35,16 +65,21 @@ bool vfPpgttRead(uint64_t root, uint64_t va, uint32_t *out, uint32_t count) {
 		const uint64_t leaf = vfPpgttLeaf(root, va + i * 4);
 		if (!leaf)
 			return false;
-		auto *desc = IOMemoryDescriptor::withPhysicalAddress(leaf & 0x7FFFFFF000ULL, PAGE_SIZE, kIODirectionIn);
-		auto *map = desc ? desc->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapReadOnly) : nullptr;
-		if (!map) {
-			OSSafeReleaseNULL(desc);
-			return false;
+		IOMemoryDescriptor *desc = nullptr;
+		IOMemoryMap *map = nullptr;
+		auto *page = reinterpret_cast<volatile uint32_t *>(vfPhysPage(leaf & 0x7FFFFFF000ULL));
+		if (!page) {
+			desc = IOMemoryDescriptor::withPhysicalAddress(leaf & 0x7FFFFFF000ULL, PAGE_SIZE, kIODirectionIn);
+			map = desc ? desc->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapReadOnly) : nullptr;
+			if (!map) {
+				OSSafeReleaseNULL(desc);
+				return false;
+			}
+			page = reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress());
 		}
-		auto *page = reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress());
 		for (uint32_t k = ((va + i * 4) & 0xFFF) / 4; k < 1024 && i < count; k++)
 			out[i++] = page[k];
-		map->release();
+		OSSafeReleaseNULL(map);
 		OSSafeReleaseNULL(desc);
 	}
 	return true;
@@ -135,7 +170,7 @@ void vfWakeVideoBatch(uint64_t root, volatile uint32_t *ring, uint32_t ringSize,
 			static uint32_t dumpedBatches = 0;
 			const bool dumpNow = gVaDump > 0 && b[5] != 0x05000000 && gVaDump--;
 			if (dumpNow || (checkKernelArgument("-ngvadump") && b[5] != 0x05000000 && dumpedBatches++ < 3))
-				for (uint32_t k = 0; k + 7 < (PAGE_SIZE - (bb & 0xFFF)) / 4 && k < 512; k += 8) {
+				for (uint32_t k = 0; k + 7 < (PAGE_SIZE - (bb & 0xFFF)) / 4 && k < 1024; k += 8) {
 					SYSLOG("ngreen", "V299: batch %llx +%03x: %08x %08x %08x %08x %08x %08x %08x %08x", static_cast<unsigned long long>(bb),
 					       k * 4, b[k], b[k + 1], b[k + 2], b[k + 3], b[k + 4], b[k + 5], b[k + 6], b[k + 7]);
 					bool end = false;
@@ -363,20 +398,25 @@ namespace {
 			const uint64_t leaf = vfPpgttLeaf(root, va + i * 4);
 			if (!leaf)
 				return false;
-			auto *desc = IOMemoryDescriptor::withPhysicalAddress(leaf & 0x7FFFFFF000ULL, PAGE_SIZE, kIODirectionInOut);
-			auto *map = desc ? desc->createMappingInTask(kernel_task, 0, kIOMapAnywhere) : nullptr;
-			if (!map) {
-				OSSafeReleaseNULL(desc);
-				return false;
+			IOMemoryDescriptor *desc = nullptr;
+			IOMemoryMap *map = nullptr;
+			auto *page = reinterpret_cast<volatile uint32_t *>(vfPhysPage(leaf & 0x7FFFFFF000ULL));
+			if (!page) {
+				desc = IOMemoryDescriptor::withPhysicalAddress(leaf & 0x7FFFFFF000ULL, PAGE_SIZE, kIODirectionInOut);
+				map = desc ? desc->createMappingInTask(kernel_task, 0, kIOMapAnywhere) : nullptr;
+				if (!map) {
+					OSSafeReleaseNULL(desc);
+					return false;
+				}
+				page = reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress());
 			}
-			auto *page = reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress());
 			for (uint32_t k = ((va + i * 4) & 0xFFF) / 4; k < 1024 && i < count; k++) {
 				page[k] = in[i++];
 				if ((k & 15) == 15 || i == count)
 					__asm__ volatile("clflush (%0)" :: "r"(&page[k]) : "memory");
 			}
 			__asm__ volatile("mfence" ::: "memory");
-			map->release();
+			OSSafeReleaseNULL(map);
 			OSSafeReleaseNULL(desc);
 		}
 		return true;
@@ -1309,11 +1349,16 @@ void vfIclDryRun(uint32_t id, uint64_t root, volatile uint32_t *ring, uint32_t r
 					gIclDumpProc[0] = 0;
 				gIclDumpBoot--;
 			}
+			// The first batches' contents only with -ngicldump: the serial
+			// console writes synchronously (~1 ms a line) inside the submission.
+			static int bootDump = -1;
+			if (bootDump < 0)
+				bootDump = checkKernelArgument("-ngicldump");
 			if ((dumped < 24 && seg == bb) || wanted) {
 				dumped++;
 				SYSLOG("ngreen", "ICLDRY: ctx=%u batch %llx dwords=%u ended=%u%s", id, static_cast<unsigned long long>(seg), len,
 				       ended, unknown ? " (unknown command)" : next ? " (chained)" : "");
-				for (uint32_t k = 0; k < len; k += 8)
+				for (uint32_t k = 0; (bootDump || wanted) && k < len; k += 8)
 					SYSLOG("ngreen", "ICLDRY: %llx+%04x: %08x %08x %08x %08x %08x %08x %08x %08x",
 					       static_cast<unsigned long long>(seg), k * 4, batch[k], batch[k + 1], batch[k + 2], batch[k + 3],
 					       batch[k + 4], batch[k + 5], batch[k + 6], batch[k + 7]);

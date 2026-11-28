@@ -1956,6 +1956,7 @@ bool TglAccel::vfSubmitWorkItem(void *that, unsigned int legacyContextId,
 	if (iclMedia < 0)
 		iclMedia = !checkKernelArgument("-ngiclnomedia");
 	const bool videoEngine = gVfContexts[slot].engineClass == 1 || gVfContexts[slot].engineClass == 2;
+	vfSlowMark("pregate");
 	if (ngKext == NGKext::ICL && gVfContexts[slot].contextBacking && !(iclMedia && videoEngine) &&
 	    checkKernelArgument("-ngicldry")) {
 		auto getter = reinterpret_cast<uint8_t *(*)(void *)>(callback->vfSharedMappedBufferGetVirtualAddress);
@@ -1975,11 +1976,13 @@ bool TglAccel::vfSubmitWorkItem(void *that, unsigned int legacyContextId,
 		            reinterpret_cast<volatile uint32_t *>(getter(ringBacking)), ringSize, previousRingTail, ringTail,
 		            static_cast<uint32_t>(hwCsType) == 0);
 	}
+	vfSlowMark("gate");
 	{
 		auto getter = reinterpret_cast<uint8_t *(*)(void *)>(callback->vfSharedMappedBufferGetVirtualAddress);
 		vfRedirectStamps(static_cast<uint32_t>(slot), reinterpret_cast<volatile uint32_t *>(getter(ringBacking)),
 		                 ringSize, previousRingTail, ringTail, getter,
 		                 reinterpret_cast<uint64_t (*)(void *)>(callback->vfMappedBufferGetGPUVirtualAddress));
+		vfSlowMark("stamps");
 		if (ngKext == NGKext::ICL && static_cast<uint32_t>(hwCsType) == 0 && checkKernelArgument("-ngiclprobe")) {
 			// Debug: unmapped addresses in a new render context's first batches.
 			auto *img = gVfContexts[slot].contextBacking ? getter(gVfContexts[slot].contextBacking) : nullptr;

@@ -666,6 +666,7 @@ void vfIclNoteHungBatch(uint32_t id, uint64_t bb);
 bool vfKnownIdleSnapshot(mach_vm_address_t mappedBufferGetter, const uint32_t *descriptor = nullptr);
 
 uint64_t vfPpgttLeaf(uint64_t root, uint64_t va, uint64_t *chain = nullptr);
+void vfPhysInit(KernelPatcher &p);
 
 bool vfPpgttRead(uint64_t root, uint64_t va, uint32_t *out, uint32_t count);
 
