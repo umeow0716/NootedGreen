@@ -12,6 +12,11 @@ KernelPatcher::KextInfo amfi {"com.apple.driver.AppleMobileFileIntegrity", paths
 const char *const allowed[] {
     "/Library/GPUBundles/AppleIntelTGLGraphicsMTLDriver.bundle/Contents/MacOS/impostor.dylib",
     "/System/Volumes/Data/Library/GPUBundles/AppleIntelTGLGraphicsMTLDriver.bundle/Contents/MacOS/impostor.dylib",
+    // WebKit's in-process (library-validated) decoder loads our VA front.
+    "/Library/GPUBundles/NootedGreenTGLMediaAdapter.bundle/Contents/MacOS/NootedGreenTGLMediaAdapter",
+    "/System/Volumes/Data/Library/GPUBundles/NootedGreenTGLMediaAdapter.bundle/Contents/MacOS/NootedGreenTGLMediaAdapter",
+    "/Library/GPUBundles/NootedGreenTGLMediaAdapter.bundle/Contents/MacOS/AppleIntelTGLGraphicsVADriver",
+    "/System/Volumes/Data/Library/GPUBundles/NootedGreenTGLMediaAdapter.bundle/Contents/MacOS/AppleIntelTGLGraphicsVADriver",
 };
 
 void *(*fileVnode)(void *);
@@ -30,9 +35,9 @@ int wrapCheckLV(void *proc, void *fg, int64_t offset, int64_t errorMessage, unsi
     if (getPath(vnode, path, &length)) return result;
     for (auto p : allowed)
         if (!strcmp(path, p)) {
-            static bool logged;
-            if (!logged) {
-                logged = true;
+            static int logged;
+            if (logged < 4) {
+                logged++;
                 SYSLOG("ngxe", "library validation admitted %s", path);
             }
             return 0;

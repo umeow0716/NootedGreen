@@ -43,6 +43,14 @@ inline Client clientForFile(const char *path, bool executable) {
         return !strcmp(path, "AppleIntelTGLGraphicsVADriver") || !strcmp(path, "TGLVA") ?
             Client::WebKitGPU : Client::None;
     }
+    // Our VA front (ngva) and its donor driver: WebKit's in-process decoder
+    // reaches them through the AppleIntelICLGraphicsVADriver alias bundle.
+    constexpr const char ngva[] = "/Library/GPUBundles/NootedGreenTGLMediaAdapter.bundle/Contents/MacOS/";
+    if (!strncmp(path, ngva, sizeof(ngva)-1)) {
+        path += sizeof(ngva)-1;
+        return !strcmp(path, "NootedGreenTGLMediaAdapter") || !strcmp(path, "AppleIntelTGLGraphicsVADriver") ?
+            Client::WebKitGPU : Client::None;
+    }
     constexpr const char metal[] = "/Library/GPUBundles/AppleIntelTGLGraphicsMTLDriver.bundle/Contents/MacOS/";
     if (strncmp(path, metal, sizeof(metal)-1)) return Client::None;
     path += sizeof(metal)-1;
