@@ -155,6 +155,57 @@ static uint64_t vfWriteEventBarrierCommand(void *that, void *queue, void *event,
 	return reinterpret_cast<uint64_t (*)(void *, void *, void *, void *, int)>(gVfWriteEventBarrierOrg)(
 		that, queue, event, barrier, -1);
 }
+// Metal GPUStartTime/GPUEndTime come from IGAccelBlockFence::getHostTime. The
+// fence's raw GPU ticks (TIMESTAMP SRMs around the submission) are valid on the
+// VF, but Apple converts them through the trace-stream time tuples, which
+// TelemetryDisable leaves empty (and the VF cannot read TIMESTAMP over MMIO), so
+// the result is -1 and Metal reports 0. Convert here instead: ticks -> ns via the
+// crystal frequency getGPUInfo stored, plus a GPU->mach offset estimated from
+// completions (getHostTime runs right after a fence retires, so now - end is
+// the offset plus a small latency; keep each window's minimum, let it rise at
+// most 200 us per window to follow clock drift without trusting late callers).
+static mach_vm_address_t gVfBlockFenceHostTimeOrg;
+static uint64_t vfTicksNs(uint64_t ticks, uint64_t hz) {
+	return ticks / hz * 1000000000ULL + ticks % hz * 1000000000ULL / hz;
+}
+static uint64_t vfHiLoHi(const uint32_t *w) {
+	uint32_t hi = w[0] == w[2] ? w[0] : (static_cast<int32_t>(w[1]) < 0 ? w[0] : w[2]);
+	return static_cast<uint64_t>(hi) << 32 | w[1];
+}
+static int64_t gVfGpuTimeOffset;
+static uint64_t gVfGpuTimeHz;
+static void vfBlockFenceHostTime(void *that, uint64_t *start, uint64_t *end) {
+	static int64_t windowMin;
+	int64_t &offset = gVfGpuTimeOffset;
+	static uint64_t windowEnd;
+	static uint32_t windowCount;
+	auto *f = static_cast<uint8_t *>(that);
+	bool valid = f[0xf4] & 1;
+	uint32_t idx = *reinterpret_cast<uint32_t *>(f + 0xf0);
+	auto *accel = *reinterpret_cast<uint8_t **>(f + 0x10);
+	auto *bfm = accel ? *reinterpret_cast<uint8_t **>(accel + 0x1268) : nullptr;
+	auto *table = bfm ? *reinterpret_cast<uint8_t **>(bfm + 0x20) : nullptr;
+	uint32_t raw[7] {};
+	if (valid && table) memcpy(raw, table + idx * 28, sizeof(raw));
+	reinterpret_cast<void (*)(void *, uint64_t *, uint64_t *)>(gVfBlockFenceHostTimeOrg)(that, start, end);
+	if (!valid || !table || !start || !end || (*start != UINT64_MAX && *end != UINT64_MAX)) return;
+	uint64_t hz = *reinterpret_cast<uint32_t *>(accel + 0x11bc);
+	if (!hz) hz = 19200000;
+	gVfGpuTimeHz = hz;
+	uint64_t s = vfTicksNs(vfHiLoHi(raw + 1), hz), e = vfTicksNs(vfHiLoHi(raw + 4), hz);
+	if (e < s) return;
+	uint64_t now = mach_absolute_time();
+	int64_t obs = static_cast<int64_t>(now - e);
+	if (!offset || obs < offset) offset = obs;
+	if (!windowCount || obs < windowMin) windowMin = obs;
+	if (++windowCount >= 8 && now >= windowEnd) {
+		if (windowMin > offset) offset = windowMin - offset > 200000 ? offset + 200000 : windowMin;
+		windowCount = 0;
+		windowEnd = now + 2000000000ULL;
+	}
+	*start = s + offset;
+	*end = e + offset;
+}
 static mach_vm_address_t gVfMergeEventExcludingOrg, gVfCopyEventExcludingOrg, gVfTestEventExcludingOrg;
 static uint64_t vfMergeEventExcluding(void *that, void *dst, void *src, int) {
 	return reinterpret_cast<uint64_t (*)(void *, void *, void *, int)>(gVfMergeEventExcludingOrg)(that, dst, src, -1);
@@ -1065,6 +1116,11 @@ bool TglAccel::processKext(KernelPatcher &patcher, size_t index, mach_vm_address
 			// IOReport, sysctl and user-client OA paths still access PF-owned MMIO.
 			// Keep Apple's object/lifetime shape, but make every externally reachable
 			// hardware telemetry edge fail closed for a VF.
+			if (ngKext == NGKext::ICL) {
+				KernelPatcher::RouteRequest ts {"__ZN17IGAccelBlockFence11getHostTimeEPyS0_", vfBlockFenceHostTime, gVfBlockFenceHostTimeOrg};
+				SYSLOG("ngreen", "TS2: block fence GPU times %d", patcher.routeMultiple(index, &ts, 1, address, size));
+				patcher.clearError();
+			}
 			KernelPatcher::RouteRequest telemetryRoutes[] = {
 				{"__ZN18IGTelemetryManager14printDashboardEy",
 				 vfTelemetryPrintDashboard},
@@ -3582,9 +3638,20 @@ int64_t TglAccel::vfTelemetryOperation(void *that, uint64_t selector,
 	(void)that;
 	(void)selector;
 	(void)value;
-	(void)operation;
 	(void)connection;
 	(void)task;
+	// 0x7df = MTLDevice sampleTimestamps: {+0x18 CPU mach time, +0x20 GPU ticks,
+	// +0x28 status}. Native reads TIMESTAMP over MMIO (not readable on the VF);
+	// answer from the fence-derived GPU clock offset once one is known.
+	auto *op = static_cast<uint64_t *>(operation);
+	if (op && op[0] == 0x7df && gVfGpuTimeOffset && gVfGpuTimeHz) {
+		uint64_t now = mach_absolute_time();
+		uint64_t ns = now - static_cast<uint64_t>(gVfGpuTimeOffset);
+		op[3] = now;
+		op[4] = ns / 1000000000ULL * gVfGpuTimeHz + ns % 1000000000ULL * gVfGpuTimeHz / 1000000000ULL;
+		op[5] = 0;
+		return 0;
+	}
 	return static_cast<int64_t>(static_cast<int32_t>(kIOReturnUnsupported));
 }
 
