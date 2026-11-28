@@ -17,6 +17,9 @@ const char *const allowed[] {
     "/System/Volumes/Data/Library/GPUBundles/NootedGreenTGLMediaAdapter.bundle/Contents/MacOS/NootedGreenTGLMediaAdapter",
     "/Library/GPUBundles/NootedGreenTGLMediaAdapter.bundle/Contents/MacOS/AppleIntelTGLGraphicsVADriver",
     "/System/Volumes/Data/Library/GPUBundles/NootedGreenTGLMediaAdapter.bundle/Contents/MacOS/AppleIntelTGLGraphicsVADriver",
+    // ICL Metal front (MetalPluginName): WebGL (ANGLE) and WebGPU in WebKit's GPU process.
+    "/Library/GPUBundles/NootedGreenICLMTLDriver.bundle/Contents/MacOS/NootedGreenICLMTLDriver",
+    "/System/Volumes/Data/Library/GPUBundles/NootedGreenICLMTLDriver.bundle/Contents/MacOS/NootedGreenICLMTLDriver",
 };
 
 void *(*fileVnode)(void *);

@@ -18,13 +18,16 @@ Working on macOS Tahoe 26.7 (`25G229`) and 26.7.2 (`25G332`):
   mesh shaders, ray tracing, indirect dispatch, argument buffers tier 2.
   Gen11 kernels and commands are translated to Gen12 at compile and submit
   time. The TGL stack provides Metal 2 only.
-- OpenGL (hardware) through the ICL GL front bundle
+- OpenGL (hardware) and OpenCL through the ICL GL front bundle
+- Tessellation, MSAA and Metal GPU timestamps/counters (ICL stack)
 - H.264 hardware decode and encode through VideoToolbox
 - HEVC hardware decode (Main, 8-bit) and encode (Main, I/P frames; no B
   frames) through VideoToolbox
 - VP9 hardware decode (profiles 0 and 2, up to 4096 wide)
 - Looking Glass output at 1920x1080 144 Hz (separate `lg-macos` project)
 - Safari decodes H.264 and HEVC on the GPU (same VideoToolbox front)
+- Safari WebGL/WebGL2 and WebGPU (ICL stack). Tahoe's WebGPU refuses
+  any VM unless enabled once: `defaults write -g WebKitAllowWebGPUOnVMs -bool YES`
 
 Known issues:
 

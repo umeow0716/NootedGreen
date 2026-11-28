@@ -51,6 +51,9 @@ inline Client clientForFile(const char *path, bool executable) {
         return !strcmp(path, "NootedGreenTGLMediaAdapter") || !strcmp(path, "AppleIntelTGLGraphicsVADriver") ?
             Client::WebKitGPU : Client::None;
     }
+    // ICL Metal front (WebGL/WebGPU in WebKit's GPU process).
+    if (!strcmp(path, "/Library/GPUBundles/NootedGreenICLMTLDriver.bundle/Contents/MacOS/NootedGreenICLMTLDriver"))
+        return Client::WebKitGPU;
     constexpr const char metal[] = "/Library/GPUBundles/AppleIntelTGLGraphicsMTLDriver.bundle/Contents/MacOS/";
     if (strncmp(path, metal, sizeof(metal)-1)) return Client::None;
     path += sizeof(metal)-1;
