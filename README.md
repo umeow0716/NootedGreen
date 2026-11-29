@@ -19,7 +19,7 @@ Working on macOS Tahoe 26.7 (`25G229`) and 26.7.2 (`25G332`):
   Gen11 kernels and commands are translated to Gen12 at compile and submit
   time. The TGL stack provides Metal 2 only.
 - OpenGL (hardware) and OpenCL through the ICL GL front bundle
-- Tessellation, MSAA and Metal GPU timestamps/counters (ICL stack)
+- Tessellation and MSAA (ICL stack); Metal GPU timestamps/counters (both stacks)
 - Metal binary archives (build, serialize, reload without recompiling)
 - Metal function pointers, visible function tables, dynamic libraries,
   stitched functions and binary functions in compute pipelines
@@ -41,7 +41,6 @@ Working on macOS Tahoe 26.7 (`25G229`) and 26.7.2 (`25G332`):
 
 Known issues:
 
-- TGL stack: Metal GPU timestamps (`GPUStartTime`/`GPUEndTime`, `sampleTimestamps`) read 0.
 - Only macOS Tahoe is supported. On a minor update the kext checks the
   IOAcceleratorFamily2 layout it depends on and boots without acceleration if it
   changed. Tested on `25G229` and `25G332`.

@@ -183,13 +183,15 @@ static void vfBlockFenceHostTime(void *that, uint64_t *start, uint64_t *end) {
 	bool valid = f[0xf4] & 1;
 	uint32_t idx = *reinterpret_cast<uint32_t *>(f + 0xf0);
 	auto *accel = *reinterpret_cast<uint8_t **>(f + 0x10);
-	auto *bfm = accel ? *reinterpret_cast<uint8_t **>(accel + 0x1268) : nullptr;
+	// IGBlockFenceManager: accel+0x1268 in the ICL kext, +0x1238 in the TGL one
+	// (same fence fields and 28-byte raw tick entries, cleared by getTime).
+	auto *bfm = accel ? *reinterpret_cast<uint8_t **>(accel + (ngKext == NGKext::ICL ? 0x1268 : 0x1238)) : nullptr;
 	auto *table = bfm ? *reinterpret_cast<uint8_t **>(bfm + 0x20) : nullptr;
 	uint32_t raw[7] {};
 	if (valid && table) memcpy(raw, table + idx * 28, sizeof(raw));
 	reinterpret_cast<void (*)(void *, uint64_t *, uint64_t *)>(gVfBlockFenceHostTimeOrg)(that, start, end);
 	if (!valid || !table || !start || !end || (*start != UINT64_MAX && *end != UINT64_MAX)) return;
-	uint64_t hz = *reinterpret_cast<uint32_t *>(accel + 0x11bc);
+	uint64_t hz = ngKext == NGKext::ICL ? *reinterpret_cast<uint32_t *>(accel + 0x11bc) : 0;
 	if (!hz) hz = 19200000;
 	gVfGpuTimeHz = hz;
 	// TIMESTAMP is 36 bits on the VF (wraps every ~60 min at 19.2 MHz): extend
@@ -1132,7 +1134,7 @@ bool TglAccel::processKext(KernelPatcher &patcher, size_t index, mach_vm_address
 			// IOReport, sysctl and user-client OA paths still access PF-owned MMIO.
 			// Keep Apple's object/lifetime shape, but make every externally reachable
 			// hardware telemetry edge fail closed for a VF.
-			if (ngKext == NGKext::ICL) {
+			{
 				KernelPatcher::RouteRequest ts {"__ZN17IGAccelBlockFence11getHostTimeEPyS0_", vfBlockFenceHostTime, gVfBlockFenceHostTimeOrg};
 				SYSLOG("ngreen", "TS2: block fence GPU times %d", patcher.routeMultiple(index, &ts, 1, address, size));
 				patcher.clearError();
@@ -3664,7 +3666,9 @@ int64_t TglAccel::vfTelemetryOperation(void *that, uint64_t selector,
 		uint64_t now = mach_absolute_time();
 		uint64_t ns = now - static_cast<uint64_t>(gVfGpuTimeOffset);
 		op[3] = now;
-		op[4] = ns / 1000000000ULL * gVfGpuTimeHz + ns % 1000000000ULL * gVfGpuTimeHz / 1000000000ULL;
+		// In the counter's own 36-bit domain, like the GPU-written counter
+		// samples it is correlated with (vfBlockFenceHostTime extends it).
+		op[4] = (ns / 1000000000ULL * gVfGpuTimeHz + ns % 1000000000ULL * gVfGpuTimeHz / 1000000000ULL) & ((1ULL << 36) - 1);
 		op[5] = 0;
 		return 0;
 	}
