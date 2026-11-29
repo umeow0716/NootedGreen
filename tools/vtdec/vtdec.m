@@ -61,10 +61,18 @@ static void decodedCb(void *ref, void *src, OSStatus st, VTDecodeInfoFlags f,
   decoded++;
 }
 
+static void stamp(const char *what)
+{
+  if (!getenv("VTDEC_STAMP")) return;
+  struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
+  printf("stamp %.4f %s\n", ts.tv_sec + ts.tv_nsec / 1e9, what);
+}
+
 int main(int argc, char **argv)
 {
   setvbuf(stdout, NULL, _IONBF, 0);
   @autoreleasepool {
+    stamp("start");
     const int N = argc > 1 ? atoi(argv[1]) : 30;
     if (getenv("VTDEC_BASE")) base = atoi(getenv("VTDEC_BASE"));
     const int W = argc > 3 ? atoi(argv[3]) : 1280, H = argc > 4 ? atoi(argv[4]) : 720;
@@ -80,6 +88,7 @@ int main(int argc, char **argv)
     VTCompressionSessionRef enc;
     OSStatus st = VTCompressionSessionCreate(NULL, W, H, codec,
       (__bridge CFDictionaryRef)spec, NULL, NULL, encoded, NULL, &enc);
+    stamp("encoder");
     printf("%s encoder (%s) create %d\n", codec == kCMVideoCodecType_HEVC ? "hevc" : "h264", hwEncode ? "hw" : "sw", (int)st);
     if (st) return 1;
     CFBooleanRef hw = NULL;
@@ -139,7 +148,9 @@ int main(int argc, char **argv)
       CVPixelBufferRelease(pb);
       if (st) { printf("encode frame %d: %d\n", i, (int)st); break; }
     }
+    stamp("submitted");
     VTCompressionSessionCompleteFrames(enc, kCMTimeInvalid);
+    stamp("encoded");
     size_t bytes = 0;
     for (id s in samples) bytes += CMSampleBufferGetTotalSampleSize((__bridge CMSampleBufferRef)s);
     printf("encoded %lu frames, %zu bytes\n", (unsigned long)samples.count, bytes);
@@ -180,11 +191,22 @@ int main(int argc, char **argv)
         : @{(id)kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder: @YES}),
       (__bridge CFDictionaryRef)@{(id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)},
       &cb, &dec);
+    stamp("decoder");
     printf("hw decoder create %d\n", (int)st);
     if (st) return 1;
     for (id s in samples)
+    {
       VTDecompressionSessionDecodeFrame(dec, (__bridge CMSampleBufferRef)s, 0, NULL, NULL);
+      if (getenv("VTDEC_DECDELAY")) {
+        // One frame at a time, spaced out, with wall-clock stamps (fault timing).
+        VTDecompressionSessionWaitForAsynchronousFrames(dec);
+        struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
+        printf("decframe %.4f\n", ts.tv_sec + ts.tv_nsec / 1e9);
+        usleep(atoi(getenv("VTDEC_DECDELAY")) * 1000);
+      }
+    }
     VTDecompressionSessionWaitForAsynchronousFrames(dec);
+    stamp("decoded");
     printf("decoded %d errors %d mismatches %d", decoded, decodeErrors, mismatches);
     if (sources) printf(" min psnr %.1f", psnrMin);
     printf("\n");

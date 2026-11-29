@@ -41,9 +41,11 @@ Working on macOS Tahoe 26.7 (`25G229`) and 26.7.2 (`25G332`):
 
 Known issues:
 
-- H.264 hardware encode occasionally makes the host log a blocked DMA write
-  (`DMAR ... [00:02.0] fault addr 0x0`). The IOMMU stops it; nothing is
-  written. Being tracked down in the guest driver.
+- Rarely (about once per 9000 VideoToolbox pixel transfers) the host logs a
+  blocked DMA write (`DMAR ... [00:02.0] fault addr 0x0`). The IOMMU stops it
+  and nothing is written. This used to happen about 15 times as often, because
+  a PIPE_CONTROL fix-up set Gen12's Protected Memory Disable bit. That is fixed;
+  the rest is still being tracked down.
 - Only macOS Tahoe is supported. On a minor update the kext checks the
   IOAcceleratorFamily2 layout it depends on and boots without acceleration if it
   changed. Tested on `25G229` and `25G332`.

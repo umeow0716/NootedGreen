@@ -298,6 +298,10 @@ namespace {
 	uint32_t gIclDumpBoot;
 	int gIclNoopMask;
 	SYSCTL_INT(_debug, OID_AUTO, ngicl_noopmask, CTLFLAG_RW | CTLFLAG_LOCKED, &gIclNoopMask, 0, "");
+	// debug.ngicl_rawdump=N: log the next N batches of debug.ngicl_dumpproc
+	// verbatim, before and after patching.
+	int gIclRawDump;
+	SYSCTL_INT(_debug, OID_AUTO, ngicl_rawdump, CTLFLAG_RW | CTLFLAG_LOCKED, &gIclRawDump, 0, "");
 	SYSCTL_STRING(_debug, OID_AUTO, ngicl_dumpproc, CTLFLAG_RW | CTLFLAG_LOCKED, gIclDumpProc, sizeof(gIclDumpProc), "");
 	// debug.ngicl_exp: experimental command rewrites for processes named
 	// debug.ngicl_expproc (all processes when empty).
@@ -375,6 +379,7 @@ void vfIclRegisterSysctl() {
 		sysctl_register_oid(&sysctl__debug_ngicl_exp);
 		sysctl_register_oid(&sysctl__debug_ngicl_expproc);
 		sysctl_register_oid(&sysctl__debug_ngicl_noopmask);
+		sysctl_register_oid(&sysctl__debug_ngicl_rawdump);
 		sysctl_register_oid(&sysctl__debug_ngicl_kernels);
 		sysctl_register_oid(&sysctl__debug_ngicl_peek);
 		sysctl_register_oid(&sysctl__debug_ngva_dump);
@@ -588,11 +593,12 @@ namespace {
 			// PIPE_CONTROL (DC flush, texture invalidate, CS stall).
 			if (dw1 & ((1U << 5) | (1U << 10) | (1U << 20)))
 				dw0 |= 1U << 9;
-			// Gen12 write-cache flushes no longer write back L3 (TGL maps
-			// Apple's ICL MOCS indices to L3-uncached, so readers miss it):
-			// add tile cache + L3 flush to any depth/DC/RT flush.
+			// Render target and depth writes pass the Gen12 tile cache: add
+			// Tile Cache Flush to any depth/DC/RT flush. (Bit 27 is Protected
+			// Memory Disable on Gen12, not an L3 flush: setting it made the GPU
+			// issue stray PF-RID writes to IOVA 0, the host's DMAR faults.)
 			if (dw1 & ((1U << 12) | (1U << 5) | 1U))
-				dw1 |= (1U << 28) | (1U << 27);
+				dw1 |= 1U << 28;
 		}
 		struct Block {
 			uint32_t at, count, value[32];
@@ -1342,6 +1348,17 @@ static bool iclPatchBatch(uint32_t id, uint64_t root, uint64_t bb, const uint32_
 		p.displayRt = ctx->iclDisplayRt;
 		p.tiledRt = ctx->iclTiledRt;
 	}
+	const bool raw = p.dumpState && gIclRawDump > 0 && OSDecrementAtomic(&gIclRawDump) > 0;
+	auto rawDump = [&](const char *tag, const uint32_t *words) {
+		SYSLOG("ngreen", "ICLRAW: %s ctx=%u batch %llx dwords=%u engine=%s", tag, id, static_cast<unsigned long long>(bb), len,
+		       renderEngine ? "render" : "copy");
+		for (uint32_t k = 0; k < len && k < 4096; k += 8)
+			SYSLOG("ngreen", "ICLRAW: %s +%04x: %08x %08x %08x %08x %08x %08x %08x %08x", tag, k * 4, words[k], k + 1 < len ? words[k + 1] : 0,
+			       k + 2 < len ? words[k + 2] : 0, k + 3 < len ? words[k + 3] : 0, k + 4 < len ? words[k + 4] : 0,
+			       k + 5 < len ? words[k + 5] : 0, k + 6 < len ? words[k + 6] : 0, k + 7 < len ? words[k + 7] : 0);
+	};
+	if (raw)
+		rawDump("in", batch);
 	vfSlowMark("gate read");
 	if (!p.scan())
 		return false;
@@ -1349,6 +1366,17 @@ static bool iclPatchBatch(uint32_t id, uint64_t root, uint64_t bb, const uint32_
 	if (!p.apply())
 		return false;
 	vfSlowMark("gate apply");
+	if (raw) {
+		static uint32_t out[4096];
+		const uint32_t n = len < 4096 ? len : 4096;
+		for (uint32_t k = 0; k < n;) {
+			const uint32_t take = static_cast<uint32_t>((0x1000 - ((bb + k * 4) & 0xFFF)) / 4), c = take < n - k ? take : n - k;
+			if (!vfPpgttRead(root, bb + k * 4ULL, out + k, c))
+				break;
+			k += c;
+		}
+		rawDump("out", out);
+	}
 	if (ctx) {
 		ctx->iclBases[0] = p.generalBase;
 		ctx->iclBases[1] = p.surfaceBase;
