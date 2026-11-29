@@ -1428,6 +1428,7 @@ bool TglAccel::vfAttachContextDesc(void *that, const uint32_t *descriptor) {
 	entry.iclGlLrca = 0; // a reused id/LRCA starts as a Metal context
 	for (auto &b : entry.iclBases) b = 0;
 	entry.iclDisplayRt = entry.iclTiledRt = false;
+	entry.catBanned = false;
 	if (registered && policySet && entry.state == kVfGucContextRegistering)
 		entry.state = kVfGucContextRegistered;
 	else if (!registered)
@@ -1744,6 +1745,28 @@ void TglAccel::vfDetachContextDesc(void *that, const uint32_t *descriptor) {
 		vfReleaseRetiredContextBacking(gucId);
 }
 
+// V405: a banned context's batches become MI_NOOPs; the ring's own flushes
+// and stamp stores still run, so its waiters complete and nothing replays.
+static void vfDropBatches(uint32_t id, volatile uint32_t *ring, uint32_t ringSize, uint32_t from, uint32_t to) {
+	const uint32_t words = ringSize / 4;
+	if (!ring || !words || (words & (words - 1)))
+		return;
+	uint32_t dropped = 0;
+	for (uint32_t i = from / 4 % words, end = to / 4 % words, guard = 0; i != end && guard < 4096; i = (i + 1) & (words - 1), guard++) {
+		if (ring[i] != 0x18800101)
+			continue;
+		for (uint32_t k = 0; k < 3; k++) {
+			ring[(i + k) & (words - 1)] = 0;
+			__asm__ volatile("clflush (%0)" :: "r"(&ring[(i + k) & (words - 1)]) : "memory");
+		}
+		dropped++;
+	}
+	__asm__ volatile("mfence" ::: "memory");
+	static uint32_t logs = 0;
+	if (dropped && logs++ < 16)
+		SYSLOG("ngreen", "V405: dropped %u batches of CAT-banned context id=%u", dropped, id);
+}
+
 bool TglAccel::vfSubmitWorkItem(void *that, unsigned int legacyContextId,
 	                         const uint32_t *descriptor, IGHwCsType hwCsType,
 	                         unsigned int channelId, unsigned int ringSequence,
@@ -1984,6 +2007,10 @@ bool TglAccel::vfSubmitWorkItem(void *that, unsigned int legacyContextId,
 		            static_cast<uint32_t>(hwCsType) == 0);
 	}
 	vfSlowMark("gate");
+	if (gVfContexts[slot].catBanned)
+		vfDropBatches(static_cast<uint32_t>(slot), reinterpret_cast<volatile uint32_t *>(
+			reinterpret_cast<uint8_t *(*)(void *)>(callback->vfSharedMappedBufferGetVirtualAddress)(ringBacking)),
+			ringSize, previousRingTail, ringTail);
 	{
 		auto getter = reinterpret_cast<uint8_t *(*)(void *)>(callback->vfSharedMappedBufferGetVirtualAddress);
 		vfRedirectStamps(static_cast<uint32_t>(slot), reinterpret_cast<volatile uint32_t *>(getter(ringBacking)),

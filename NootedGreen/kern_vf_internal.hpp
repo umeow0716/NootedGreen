@@ -232,6 +232,9 @@ struct VfGucContext {
 	// them (TGL VPHAL batches leave the instruction base unmodified).
 	uint64_t iclBases[4];
 	bool iclDisplayRt, iclTiledRt;
+	// V405: a memory CAT banned this context: its later batches are dropped
+	// (ring stamps still complete), so a faulting kernel cannot replay.
+	bool catBanned;
 	void *task;
 	OSObject *contextBacking;
 	OSObject *ringBacking;

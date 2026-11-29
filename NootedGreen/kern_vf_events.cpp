@@ -447,12 +447,29 @@ bool TglAccel::vfCtbGucToHostAction(void *that, uint32_t *message) {
 		if (catTotal <= 4)
 			vfDumpPpgttRanges("GuC memory CAT error", 2000);
 		// V404: CATs escalated to a host GuC rcs0 engine-reset failure (whole
-		// host hung, 2026-11-24) even when spread out: 25 CATs in 10 s, each
-		// burst followed by a GuC context reset and the context faulting again.
-		// Stop new work after the first burst; retirement traffic stays usable.
-		if (catTotal >= 4 && OSCompareAndSwap(0, 1, &gVfSubmissionStopped)) {
+		// host hung, 2026-11-24): 25 CATs in 10 s, each burst followed by a GuC
+		// context reset and the context faulting again. V405: one faulting
+		// dispatch reports a burst of CATs for its context (18 in 110 ms), then
+		// GuC resets it (V330 drops the work). Ban the context so it cannot
+		// fault again; stop all VF work only when several contexts fault.
+		static uint32_t bannedContexts = 0;
+		static uint64_t banTimes[4] = {};
+		const uint32_t id = message[2];
+		bool burst = false;
+		if (gVfContexts && id < gVfContextCapacity && !gVfContexts[id].catBanned) {
+			gVfContexts[id].catBanned = true;
+			uint64_t now = 0, oldest = 0;
+			absolutetime_to_nanoseconds(mach_absolute_time(), &now);
+			oldest = banTimes[bannedContexts % 4];
+			banTimes[bannedContexts % 4] = now;
+			bannedContexts++;
+			// Four faulting contexts within 30 s: something systemic.
+			burst = bannedContexts >= 4 && now - oldest < 30ULL * 1000 * 1000 * 1000;
+			SYSLOG("ngreen", "V405: banned context id=%u after a memory CAT (%u banned)", id, bannedContexts);
+		}
+		if (burst && OSCompareAndSwap(0, 1, &gVfSubmissionStopped)) {
 			OSSynchronizeIO();
-			SYSLOG("ngreen", "V404: CAT circuit breaker: stopped VF submission after %u CATs", catTotal);
+			SYSLOG("ngreen", "V404: CAT circuit breaker: stopped VF submission after 4 faulting contexts in 30 s (%u CATs)", catTotal);
 		}
 		return true;
 	}
