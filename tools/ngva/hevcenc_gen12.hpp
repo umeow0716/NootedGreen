@@ -7,6 +7,13 @@
 // VDENC_WEIGHTSOFFSETS_STATE (5 -> 3) and VDENC_PIPE_BUF_ADDR_STATE, whose two
 // new buffers (tile row store, cumulative CU count) come from the unused
 // stream-in buffer. Row stores live in the internal cache at Gen12 offsets.
+//
+// Random access B frames (L1 reference after the current picture; G11 only
+// knows low-delay B, L0 == L1): the VDEnc commands get what the media driver's
+// Gen12 path programs for them (mhw_vdbox_vdenc_g12_X.h, bIsLowDelayB false),
+// and the backward reference's surfaces: its reconstruction (from the HCP
+// reference list) and the 8x/4x downscaled copies VDEnc wrote while encoding
+// it, remembered from that batch.
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
@@ -38,6 +45,12 @@ inline uint32_t commandLength(uint32_t h) {
 // Memory attributes as the Linux media driver sets them on Gen12; the row-store
 // cache select bit stays.
 inline uint32_t mocs(uint32_t v) { return v & 0x1000 ? 0x1000 : 6; }
+// Reconstructed picture -> the downscaled copies written with it (relocation
+// entries). Callers serialize.
+struct Downscaled { uint32_t recon[5], ds8[5], ds4[5]; };
+inline Downscaled downscaled[16];
+inline uint32_t downscaledNext;
+inline bool sameResource(const uint32_t *a, const uint32_t *b) { return a[1] == b[1] && a[2] == b[2] && a[3] == b[3]; }
 } // namespace detail
 
 // in: the batch (MI_BATCH_BUFFER_END included); record: the 0x82 record,
@@ -52,17 +65,21 @@ inline bool convert(const uint32_t *in, size_t words, const uint32_t *record, si
 	}
 	// Frame size and slice QP for the row-store layout, the borrowed buffers and
 	// the walker's QP tables.
-	uint32_t width = 0, height = 0, qp = 0;
+	uint32_t width = 0, height = 0, qp = 0, l0 = 0, l1 = 0;
 	bool intra = false;
 	for (size_t i = 10; i < words;) {
 		const uint32_t h = in[i], n = commandLength(h);
 		if (!n || i + n > words) { o.reason = "parse"; return false; }
 		if (h == 0x70890023) width = (in[i + 1] & 0xffff) + 1, height = (in[i + 1] >> 16) + 1;
 		if (h == 0x73940009) qp = in[i + 3] >> 6 & 0x3f, intra = (in[i + 3] & 3) == 2;
+		if (h == 0x73920010) (in[i + 1] & 1 ? l1 : l0) = in[i + 2] | 1U << 31;
 		if (h >> 23 == 0x0a) break;
 		i += n;
 	}
 	if (!width || width > 4096 || height < 128 || height > 4096 || !qp) { o.reason = "geometry"; return false; }
+	// HCP_REF_IDX_STATE entry: POC difference (bits 0-7), frame ID (8-10).
+	const bool randomAccess = l0 && l1 && l0 != l1;
+	const uint32_t l1Id = l1 >> 8 & 7, l1Poc = l1 & 0xff;
 	// RowStoreCacheAddrHEVC index 1 (4:2:0, LCU 32/64, width <= 4096), in
 	// 64-byte units: metadata line, deblocking line, SAO line, VDEnc, HSAO.
 	constexpr uint32_t dat = 0, df = 256, sao = 1280, vdenc = 1824, hsao = 1792;
@@ -73,7 +90,7 @@ inline bool convert(const uint32_t *in, size_t words, const uint32_t *record, si
 	static uint32_t map[2048]; // callers serialize
 	struct Extra { uint32_t from, to, tmpl; bool replace; };
 	Extra extra[16];
-	uint32_t extras = 0, drop[16], drops = 0, streamInAt = 0, tileAt = 0;
+	uint32_t extras = 0, drop[16], drops = 0, streamInAt = 0, tileAt = 0, hcpAt = 0, pbaAt = 0, pbaOut = 0;
 	uint32_t *out = o.batch;
 	size_t w = 0;
 	constexpr size_t cap = sizeof(o.batch) / 4;
@@ -129,6 +146,7 @@ inline bool convert(const uint32_t *in, size_t words, const uint32_t *record, si
 		}
 		case 0x73820077: { // HCP_PIPE_BUF_ADDR_STATE
 			copy();
+			hcpAt = static_cast<uint32_t>(i);
 			static const uint8_t attributes[] = {3, 6, 9, 12, 15, 18, 21, 24, 27, 30, 33, 36, 53, 56, 59, 62, 65, 82, 85, 88, 91, 94, 97, 100,
 				103, 106, 109, 112, 115, 118};
 			for (uint32_t k : attributes) out[at + k] = mocs(out[at + k]);
@@ -147,7 +165,8 @@ inline bool convert(const uint32_t *in, size_t words, const uint32_t *record, si
 			break;
 		}
 		case 0x70800000: // VDENC_PIPE_MODE_SELECT 2 -> 6: 4:2:0, prefetch as the media driver
-			put(0x70800004), put(in[i + 1] | 1U << 15 | 1U << 21 | 2U << 23), put(0x002b030a), put(0x04010303), put(0), put(0);
+			put(0x70800004), put(in[i + 1] | 1U << 15 | 1U << 21 | 2U << 23 | (randomAccess ? 1U << 18 : 0)), put(0x002b030a), put(0x04010303),
+				put(0), put(0);
 			pipeMode = true;
 			break;
 		case 0x70810004:
@@ -162,6 +181,7 @@ inline bool convert(const uint32_t *in, size_t words, const uint32_t *record, si
 		case 0x7084003c: // VDENC_PIPE_BUF_ADDR_STATE 62 -> 71
 			copy();
 			out[at] = 0x70840045;
+			pbaAt = static_cast<uint32_t>(i), pbaOut = static_cast<uint32_t>(at);
 			for (uint32_t k = 3; k <= 60; k += 3) out[at + k] = mocs(out[at + k]);
 			out[at + 16] = vdenc << 6, out[at + 17] = 0, out[at + 18] = 0x1000;
 			drop[drops++] = static_cast<uint32_t>(i + 16);
@@ -185,6 +205,14 @@ inline bool convert(const uint32_t *in, size_t words, const uint32_t *record, si
 			copy();
 			out[at] = 0x70890031;
 			out[at + 7] &= ~(1U << 9);
+			if (randomAccess) {
+				out[at + 2] &= ~(1U << 20);                           // picture type B (2), not low-delay B (3)
+				out[at + 3] = (out[at + 3] & ~0xff00U) | l1Poc << 8;  // POC difference of ref 0 in L1
+				out[at + 7] &= 0xfff7feff;
+				out[at + 8] = 0x54555555;
+				out[at + 9] = (out[at + 9] & 0xffff0000) | 0x5555;
+				out[at + 11] = 0x81070700;                             // L0 ref 0 in slot 0, the backward one in slot 1
+			}
 			zeros(14);
 			break;
 		case 0x73880080: // HCP_RDOQ_STATE 130 -> 154
@@ -238,10 +266,15 @@ inline bool convert(const uint32_t *in, size_t words, const uint32_t *record, si
 		if (replace) d[2] = (d[2] & 0x0fffffff) | tmpl;
 		return true;
 	};
+	const uint32_t *reconEntry = nullptr, *ds8Entry = nullptr, *ds4Entry = nullptr, *l1Entry = nullptr;
 	for (size_t k = 3; k + 5 <= length && record[k] & 1; k += 5) {
 		const uint32_t *e = record + k, from = e[0] >> 5 & 0xfffff;
 		if (from >= words) { o.reason = "relocation offset"; return false; }
 		if (from == streamInAt) streamInEntry = e;
+		if (hcpAt && from == hcpAt + 1) reconEntry = e;
+		if (hcpAt && from == hcpAt + 37 + 2 * l1Id) l1Entry = e;
+		if (pbaAt && from == pbaAt + 49) ds8Entry = e;
+		if (pbaAt && from == pbaAt + 52) ds4Entry = e;
 		bool dropped = false;
 		for (uint32_t d = 0; d < drops; d++) dropped |= drop[d] == from;
 		if (dropped) continue;
@@ -250,6 +283,28 @@ inline bool convert(const uint32_t *in, size_t words, const uint32_t *record, si
 			if (extra[x].from == from && !emit(e, extra[x].to, extra[x].tmpl, extra[x].replace)) { o.reason = "relocation"; return false; }
 	}
 	if (!streamInEntry || (streamInEntry[0] >> 1 & 3)) { o.reason = "stream-in"; return false; }
+	if (randomAccess) {
+		// VDENC_PIPE_BUF_ADDR_STATE: 8x downscaled backward reference (DW4),
+		// backward reference (DW31), 4x downscaled (DW40); read-only.
+		const Downscaled *d = nullptr;
+		for (const auto &x : downscaled)
+			if (l1Entry && x.recon[0] && sameResource(x.recon, l1Entry)) d = &x;
+		if (!d || !pbaOut) { o.reason = "backward reference"; return false; }
+		uint32_t e[5];
+		memcpy(e, d->ds8, 20), e[0] &= ~(1U << 4);
+		if (!emit(e, pbaOut + 4, 0, false)) { o.reason = "relocation"; return false; }
+		if (!emit(l1Entry, pbaOut + 31, 0, false)) { o.reason = "relocation"; return false; }
+		memcpy(e, d->ds4, 20), e[0] &= ~(1U << 4);
+		if (!emit(e, pbaOut + 40, 0, false)) { o.reason = "relocation"; return false; }
+		o.batch[pbaOut + 6] = o.batch[pbaOut + 33] = o.batch[pbaOut + 42] = 6;
+	}
+	if (reconEntry && ds8Entry && ds4Entry) {
+		Downscaled *d = nullptr;
+		for (auto &x : downscaled)
+			if (x.recon[0] && sameResource(x.recon, reconEntry)) d = &x;
+		if (!d) d = &downscaled[downscaledNext++ % 16];
+		memcpy(d->recon, reconEntry, 20), memcpy(d->ds8, ds8Entry, 20), memcpy(d->ds4, ds4Entry, 20);
+	}
 	uint32_t borrowed[5] = {streamInEntry[0] | 1U << 4, streamInEntry[1], streamInEntry[2], 0, 0};
 	if (!emit(borrowed, tileAt, 0, false)) { o.reason = "relocation"; return false; }
 	borrowed[2] += cuOffset;

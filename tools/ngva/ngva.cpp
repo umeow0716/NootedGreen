@@ -1186,21 +1186,33 @@ int encVdencExecute(void *encoder) {
 		if (auto done = at<void (*)()>(static_cast<uint8_t *>(encoder), iclFrameDone)) done();
 	return result;
 }
+// CodechalVdencHevcStateG11::ValidateRefFrameData (slot 72) clamps the reference
+// counts, then rejects slices whose L0 and L1 differ (random access B frames):
+// Gen11 VDEnc has no backward references, Gen12's does. Keep the clamping.
+constexpr uintptr_t iclVdencSlot72 = 0x78fe40 + 72 * 8, iclValidateRefs = 0xec850;
+using ValidateRefs = int (*)(void *, void *);
+ValidateRefs iclValidateRefsOriginal;
+// Random access: one reference per list (hevcenc_gen12.hpp places them in VDEnc
+// slots 0 and 1; Gen12 takes one backward reference).
+int encValidateRefs(void *encoder, void *slice) {
+	const int result = iclValidateRefsOriginal(encoder, slice);
+	if (result != 2 || !slice) return result;
+	at<uint8_t>(static_cast<uint8_t *>(slice), 0x170) = 0; // num_ref_idx_l0_active_minus1
+	at<uint8_t>(static_cast<uint8_t *>(slice), 0x171) = 0; // num_ref_idx_l1_active_minus1
+	return 0;
+}
 // AppleGVAHEVCEncoder asks Intel drivers for 32x32 CTBs: the requested size (session
 // storage +0x4778) defaults to 32 at each encodeFrame (plugin class slot
 // 0x33950) when 0, and every CTB count follows it. Ask for 64 first.
 struct Time { int64_t value; int32_t scale; uint32_t flags; int64_t epoch; };
 using EncodeFrame2 = int (*)(void *, void *, void *, Time, Time, void *, uint32_t *);
-constexpr uintptr_t pluginEncodeFrameSlot = 0x33950, pluginEncodeFrame = 0x5c08, pluginRequestedCtb = 0x4778,
-	pluginAllowReordering = 0x81; // kVTCompressionPropertyKey_AllowFrameReordering
+constexpr uintptr_t pluginEncodeFrameSlot = 0x33950, pluginEncodeFrame = 0x5c08, pluginRequestedCtb = 0x4778;
 EncodeFrame2 pluginEncode;
 int encEncodeFrame(void *encoder, void *token, void *image, Time pts, Time duration, void *properties, uint32_t *flags) {
 	static auto base = reinterpret_cast<void *(*)(void *)>(dlsym(RTLD_DEFAULT, "VTVideoEncoderGetCMBaseObject"));
 	static auto storage = reinterpret_cast<uint8_t *(*)(void *)>(dlsym(RTLD_DEFAULT, "CMBaseObjectGetDerivedStorage"));
 	if (auto *session = base && storage ? storage(base(encoder)) : nullptr) {
 		if (!at<uint32_t>(session, pluginRequestedCtb)) at<uint32_t>(session, pluginRequestedCtb) = 64;
-		// VDEnc has no backward references: no frame reordering (B frames).
-		at<uint8_t>(session, pluginAllowReordering) = 0;
 	}
 	return pluginEncode(encoder, token, image, pts, duration, properties, flags);
 }
@@ -1245,6 +1257,11 @@ int AVD_CreateAVDAccelerator(void **accelerator, const void *input, void *metada
 			at<uintptr_t>(reinterpret_cast<uint8_t *>(iclBase), iclVdencSlot73) == iclBase + iclVdencExecute &&
 			replacePointer<Execute>(iclVdencSlot73, encVdencExecute, iclVdencExecuteOriginal, iclBase) && hookPlugin();
 		if (!icl) return 7;
+		// B frames (random access) as the session allows them; without the hook
+		// the driver rejects them and the encode fails.
+		static const bool bframes = at<uintptr_t>(reinterpret_cast<uint8_t *>(iclBase), iclVdencSlot72) == iclBase + iclValidateRefs &&
+			replacePointer<ValidateRefs>(iclVdencSlot72, encValidateRefs, iclValidateRefsOriginal, iclBase);
+		if (!bframes) return 7;
 		const int result = iclCreate(accelerator, input, metadata);
 		syslog(LOG_NOTICE, "ngva: HEVC encoder on the ICL VA driver (%d)", result);
 		return result;

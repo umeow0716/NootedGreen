@@ -25,7 +25,7 @@ Working on macOS Tahoe 26.7 (`25G229`) and 26.7.2 (`25G332`):
   stitched functions and binary functions in compute pipelines
 - H.264 hardware decode and encode through VideoToolbox
 - HEVC hardware decode (Main and Main 10) and encode (Main and Main 10,
-  I/P frames; no B frames) through VideoToolbox
+  including B frames) through VideoToolbox
 - VTPixelTransferSession conversions and scaling on the GPU (VideoToolbox's
   Metal path; AppleGVA's VEBOX pixel processor is declined)
 - VP9 hardware decode (profiles 0 and 2, up to 4096 wide)

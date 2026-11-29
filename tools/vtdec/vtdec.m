@@ -90,6 +90,8 @@ int main(int argc, char **argv)
       printf("bitrate %d\n", (int)VTSessionSetProperty(enc, kVTCompressionPropertyKey_AverageBitRate, (__bridge CFTypeRef)@(atoi(getenv("VTDEC_BITRATE")))));
     if (getenv("VTDEC_HIGH") || getenv("VTDEC_MAIN"))
       printf("profile %d\n", (int)VTSessionSetProperty(enc, kVTCompressionPropertyKey_ProfileLevel, getenv("VTDEC_MAIN") ? kVTProfileLevel_H264_Main_AutoLevel : kVTProfileLevel_H264_High_AutoLevel));
+    if (getenv("VTDEC_P010") && codec == kCMVideoCodecType_HEVC)
+      printf("profile %d\n", (int)VTSessionSetProperty(enc, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_HEVC_Main10_AutoLevel));
     if (getenv("VTDEC_NOREORDER"))
       VTSessionSetProperty(enc, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
     if (getenv("VTDEC_KEYINT"))
@@ -100,13 +102,25 @@ int main(int argc, char **argv)
       CVPixelBufferPoolRef pool = getenv("VTDEC_POOL") ? VTCompressionSessionGetPixelBufferPool(enc) : NULL;
       if (pool) CVPixelBufferPoolCreatePixelBuffer(NULL, pool, &pb);
       const int SW = getenv("VTDEC_SRCW") ? atoi(getenv("VTDEC_SRCW")) : W, SH = getenv("VTDEC_SRCH") ? atoi(getenv("VTDEC_SRCH")) : H;
-      if (!pb) CVPixelBufferCreate(NULL, SW, SH, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+      if (!pb) CVPixelBufferCreate(NULL, SW, SH, getenv("VTDEC_P010") ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
         (__bridge CFDictionaryRef)@{(id)kCVPixelBufferIOSurfacePropertiesKey: @{}}, &pb);
       if (i == 0) printf("input from %s, format %08x\n", pool ? "session pool" : "own buffer", (unsigned)CVPixelBufferGetPixelFormatType(pb));
       CVPixelBufferLockBaseAddress(pb, 0);
       for (size_t p = 0; p < 2; p++)
         memset(CVPixelBufferGetBaseAddressOfPlane(pb, p), p ? 128 : base + (8 * i) % 200,
           CVPixelBufferGetBytesPerRowOfPlane(pb, p) * CVPixelBufferGetHeightOfPlane(pb, p));
+      if (getenv("VTDEC_INPUT")) {
+        // Raw NV12 (P010 with VTDEC_P010) frames of the source size (looped).
+        static FILE *in;
+        if (!in) in = fopen(getenv("VTDEC_INPUT"), "rb");
+        const size_t rowBytes = getenv("VTDEC_P010") ? SW * 2 : SW;
+        for (size_t p = 0; in && p < 2; p++) {
+          uint8_t *dst = CVPixelBufferGetBaseAddressOfPlane(pb, p);
+          size_t pitch = CVPixelBufferGetBytesPerRowOfPlane(pb, p), h = CVPixelBufferGetHeightOfPlane(pb, p);
+          for (size_t r = 0; r < h; r++)
+            if (fread(dst + r * pitch, 1, rowBytes, in) != rowBytes) { rewind(in); fread(dst + r * pitch, 1, rowBytes, in); }
+        }
+      }
       if (getenv("VTDEC_NOISE")) {
         // Textured, moving content; keep the centre pixel at the expected luma.
         uint8_t *y = CVPixelBufferGetBaseAddressOfPlane(pb, 0);
