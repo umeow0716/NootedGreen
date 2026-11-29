@@ -866,6 +866,7 @@ bool TglAccel::processKext(KernelPatcher &patcher, size_t index, mach_vm_address
 			SYSLOG("ngreen", "ICL: user clients blocked (kernel-only bring-up)");
 		}
 		vfIclRegisterSysctl(); // debug sysctls (batch dumps) in both modes
+		ngIopFamilyKext(patcher, index, address, size);
 		V373::install(patcher);
 		if (!familyLayoutMatches(patcher, index, address, size)) {
 			gTglAccelDisabled = true;
@@ -3326,6 +3327,8 @@ bool TglAccel::start(void *that, void *provider)
 	// removes the UUID-pinned native synchronous publication, so this is the
 	// only VF publication and matching cannot observe partial callback state.
 	service->registerService(kIOServiceAsynchronous);
+	if (vfActive)
+		ngIopAcceleratorReady(that);
 	return result;
 }
 

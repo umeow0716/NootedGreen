@@ -118,6 +118,9 @@ extern void *gVfGlobalPageTable;
 extern void *gVfHardwareGuc;
 
 extern void *gVfAccelerator;
+// IOPresentment bring-up (kern_iop.cpp): the VF accelerator has started.
+void ngIopAcceleratorReady(void *accel);
+void ngIopFamilyKext(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size);
 
 extern OSObject *gVfStopMemoryManager;
 

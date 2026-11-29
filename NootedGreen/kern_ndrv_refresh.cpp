@@ -9,6 +9,13 @@
 #include <IOKit/graphics/IOGraphicsTypes.h>
 #include <IOKit/pci/IOPCIDevice.h>
 #include <kern/sched_prim.h>
+#include <sys/sysctl.h>
+
+void ngIopFramebuffer(IOService *fb);
+void ngIopVblank(IOService *fb);
+void ngIopNdrvKext(KernelPatcher &p, size_t index, mach_vm_address_t address, size_t size);
+bool ngIopPlatformFunction(IOService *fb, const OSSymbol *fn, void *p1, void *p2, void *p3, void *p4, IOReturn *ret);
+void ngIopAgdcKext(KernelPatcher &p, size_t index, mach_vm_address_t address, size_t size);
 
 // V399: the hardware cursor WindowServer drives (V353) is handed to the
 // Looking Glass host, as Windows hands it to an indirect display driver
@@ -101,9 +108,12 @@ IOReturn NGCursorUserClient::clientClose() {
 namespace {
 const char *ndrvPaths[] {"/System/Library/Extensions/IONDRVSupport.kext/IONDRVSupport"};
 const char *iofbPaths[] {"/System/Library/Extensions/IOGraphicsFamily.kext/IOGraphicsFamily"};
+const char *agdcPaths[] {"/System/Library/Extensions/AppleGraphicsControl.kext/Contents/PlugIns/"
+                         "AppleGraphicsDeviceControl.kext/Contents/MacOS/AppleGraphicsDeviceControl"};
 KernelPatcher::KextInfo kexts[] {
     {"com.apple.iokit.IOGraphicsFamily", iofbPaths, arrsize(iofbPaths), {true}, {}, KernelPatcher::KextInfo::Unloaded},
     {"com.apple.iokit.IONDRVSupport", ndrvPaths, arrsize(ndrvPaths), {true}, {}, KernelPatcher::KextInfo::Unloaded},
+    {"com.apple.AppleGraphicsDeviceControl", agdcPaths, arrsize(agdcPaths), {true}, {}, KernelPatcher::KextInfo::Unloaded},
 };
 
 // Display refresh; boot-arg ngrefresh=<Hz> (24-240), default 120: at 144 Hz a
@@ -117,6 +127,13 @@ constexpr size_t kVblDeltaOffset = 0x48; // StdFBShmem_t::vblDelta
 
 using GetInfo = int (*)(void *, int32_t, void *);
 GetInfo orgGetInfo;
+using CallPlatformFunction = IOReturn (*)(IOService *, const OSSymbol *, bool, void *, void *, void *, void *);
+CallPlatformFunction orgCallPlatformFunction;
+IOReturn wrapCallPlatformFunction(IOService *that, const OSSymbol *fn, bool wait, void *p1, void *p2, void *p3, void *p4) {
+    IOReturn ret;
+    if (ngIopPlatformFunction(that, fn, p1, p2, p3, p4, &ret)) return ret;
+    return orgCallPlatformFunction(that, fn, wait, p1, p2, p3, p4);
+}
 using HandleVBL = void (*)(IOService *, void *);
 HandleVBL handleVBL;
 
@@ -230,6 +247,7 @@ struct Vblank {
 
 void vblankFire(Vblank *v) {
     handleVBL(v->fb, nullptr);
+    ngIopVblank(v->fb);
     uint64_t now = mach_absolute_time(), period;
     nanoseconds_to_absolutetime(kPeriodNs, &period);
     // handleVBL stamps the wakeup time and its distance to the previous one,
@@ -248,6 +266,7 @@ void vblankFire(Vblank *v) {
 }
 
 bool startVblank(void *, void *, IOService *fb, IONotifier *) {
+    ngIopFramebuffer(fb);
     // Built by the first WindowServer, before the 144 Hz mode info above was in
     // place; the next WindowServer reuses it unless it is gone.
     fb->removeProperty("IOFBConfig");
@@ -545,11 +564,20 @@ bool NDRVRefresh::processKext(KernelPatcher &p, size_t index, mach_vm_address_t 
         p.clearError();
         SYSLOG("ngreen", "V399: cursor image converter %d", convertCursorImage != nullptr);
         SYSLOG("ngreen", "V351: vblank handler %d", handleVBL != nullptr);
+        KernelPatcher::RouteRequest cpf {"__ZN13IOFramebuffer20callPlatformFunctionEPK8OSSymbolbPvS3_S3_S3_",
+            wrapCallPlatformFunction, orgCallPlatformFunction};
+        SYSLOG("ngreen", "IOP: framebuffer platform functions %d", p.routeMultiple(index, &cpf, 1, address, size));
+        p.clearError();
         graphicsSeen = true;
         maybeStart();
         return true;
     }
+    if (index == kexts[2].loadIndex) {
+        ngIopAgdcKext(p, index, address, size);
+        return true;
+    }
     if (index != kexts[1].loadIndex) return false;
+    ngIopNdrvKext(p, index, address, size);
     KernelPatcher::RouteRequest route {"__ZN17IONDRVFramebuffer28getInformationForDisplayModeEiP24IODisplayModeInformation",
         wrapGetInfo, orgGetInfo};
     const bool ok = p.routeMultiple(index, &route, 1, address, size);
