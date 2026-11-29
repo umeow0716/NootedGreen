@@ -414,6 +414,14 @@ static uint32_t iclCommandLength(uint32_t dw) {
 namespace {
 	constexpr uint32_t kIclMaxEdits = 4096;
 	constexpr uint32_t kIclMaxBlocks = 128;
+	// V407 breadcrumbs: Apple's PIPE_CONTROLs (each 3D state preamble opens
+	// with a stalling one, and they sit between draws) target the dummy page
+	// at 0x40000000 (filled with 0xfeedbeef). They write an immediate to a
+	// per-context slot there instead, batch serial << 12 | index, so a reset
+	// shows between which two of them the GPU hung.
+	constexpr uint32_t kCrumbDummy = 0x40000010, kCrumbBase = 0x40000800;
+	inline uint32_t crumbSlot(uint32_t id) { return kCrumbBase + (id & 0xFF) * 8; }
+	uint32_t gCrumbSerial;
 	struct IclPatcher {
 		uint32_t id;
 		uint64_t root, bb;
@@ -441,6 +449,7 @@ namespace {
 		// dword of the closest preceding MI_NOOP: the 3D state commands in
 		// between move back one dword (applied after all other edits).
 		uint32_t lastNoop = ~0U;
+		uint32_t crumbSerial = 0, crumbs = 0; // V407
 		uint32_t vfeAt = ~0U; // the last MEDIA_VFE_STATE
 		bool unfused = false;
 		// Translator marker of kernels that call functions (kNgCallMarker).
@@ -854,6 +863,26 @@ namespace {
 					}
 					vfeAt = k;
 				}
+				bool pcDone = false;
+				if (renderEngine && op == 0x7A00 && cl == 6) {
+					// One edit per dword: the Gen12 flush fix-up below, then breadcrumbs.
+					uint32_t d0 = dw, flags = batch[k + 1];
+					pcFix(d0, flags);
+					pcDone = true;
+					if (d0 != dw && !rewrite(k, d0))
+						return false;
+					// Every PIPE_CONTROL aimed at the dummy page becomes a breadcrumb
+					// (adding the immediate write where it had none).
+					const bool crumb = batch[k + 2] == kCrumbDummy && !batch[k + 3] && ((flags >> 14) & 3) <= 1;
+					if (crumb)
+						flags |= 1U << 14;
+					if (flags != batch[k + 1] && !rewrite(k + 1, flags))
+						return false;
+					if (crumb && !crumbSerial)
+						crumbSerial = ++gCrumbSerial & 0xFFFFF;
+					if (crumb && (!rewrite(k + 2, crumbSlot(id)) || !rewrite(k + 4, (crumbSerial << 12) | (crumbs++ & 0xFFF)) || !rewrite(k + 5, id)))
+						return false;
+				}
 				if (op == 0x782A)
 					sawBtp = true;
 				if ((exp & 8192) && op == 0x7B00 && !sawBtp) {
@@ -980,7 +1009,7 @@ namespace {
 					// (32 handles) in Gen11 batches; per-poly is always valid.
 					if (((batch[k + 2] >> 29) & 3) == 0 && !rewrite(k + 2, batch[k + 2] | (1U << 29)))
 						return false;
-				} else if (op == 0x7a00 && cl >= 2) { // PIPE_CONTROL
+				} else if (op == 0x7a00 && cl >= 2 && !pcDone) { // PIPE_CONTROL
 					uint32_t d0 = batch[k], d1 = batch[k + 1];
 					pcFix(d0, d1);
 					if (d0 != batch[k] && !rewrite(k, d0))
@@ -1450,20 +1479,105 @@ void vfIclDryRun(uint32_t id, uint64_t root, volatile uint32_t *ring, uint32_t r
 // (reported by vfDumpResetContext), as the GPU sees them after patching.
 void vfIclNoteHungBatch(uint32_t id, uint64_t bb) {
 	static uint32_t reports = 0;
-	if (reports++ >= 3)
+	if (reports++ >= 4)
 		return;
 	const uint64_t root = gIclRoots[id % 256].id == id ? gIclRoots[id % 256].root : 0;
-	static uint32_t b[16384];
+	static uint32_t b[65536];
 	uint32_t have = 0;
-	while (root && have < 16384) {
+	while (root && have < 65536) {
 		const uint64_t va = bb + have * 4ULL;
 		const uint32_t n = static_cast<uint32_t>((0x1000 - (va & 0xFFF)) / 4);
-		if (have + n > 16384 || !vfPpgttRead(root, va, b + have, n))
+		if (have + n > 65536 || !vfPpgttRead(root, va, b + have, n))
 			break;
 		have += n;
 	}
+	// V407: the last breadcrumb this context wrote; the hang is between that
+	// PIPE_CONTROL and the next one.
+	uint32_t slot[2] {}, from = 0, to = have;
+	if (root && vfPpgttRead(root, crumbSlot(id), slot, 2)) {
+		uint32_t segs = 0, hit = ~0U;
+		uint64_t chain = 0;
+		for (uint32_t k = 0; k < have;) {
+			const uint32_t cl = iclCommandLength(b[k]);
+			if (!cl || k + cl > have)
+				break;
+			if ((b[k] & 0xFF8000FFU) == 0x18800001U && k + 2 < have) {
+				chain = b[k + 1] | (static_cast<uint64_t>(b[k + 2] & 0xFFFF) << 32);
+				SYSLOG("ngreen", "ICLCRUMB: id=%u +%05x %08x chains to %llx (%u breadcrumbs before)", id, k * 4, b[k],
+				       static_cast<unsigned long long>(chain), segs);
+				break;
+			}
+			if ((b[k] >> 16) == 0x7A00 && cl == 6 && b[k + 2] == crumbSlot(id)) {
+				segs++;
+				if (hit != ~0U && to == have)
+					to = k;
+				if (b[k + 4] == slot[0]) {
+					hit = b[k + 4] & 0xFFF;
+					from = k;
+				}
+			}
+			if (b[k] == 0x05000000)
+				break;
+			k += cl;
+		}
+		SYSLOG("ngreen", "ICLCRUMB: id=%u slot %08x:%08x, batch %u breadcrumbs, hang after %d (+%05x..+%05x)", id, slot[1], slot[0], segs,
+		       hit == ~0U ? -1 : static_cast<int>(hit), from * 4, to * 4);
+		if (hit == ~0U)
+			from = 0;
+		// The shaders of the hung range (VS, PS) as the GPU runs them: up to
+		// 4 KiB from each kernel start (hex, for IGA).
+		const uint64_t ib = gVfContexts && id < gVfContextCount ? gVfContexts[id].iclBases[3] : 0;
+		if (hit != ~0U && ib) {
+			uint32_t seen[8] {}, nseen = 0;
+			for (uint32_t k = from; k < to && k < have;) {
+				const uint32_t cl = iclCommandLength(b[k]);
+				if (!cl || k + cl > have)
+					break;
+				const uint32_t op = b[k] >> 16;
+				if ((op == 0x7820 || op == 0x7810) && cl > 2 && b[k + 1]) {
+					const uint32_t ksp = b[k + 1] & ~0x3FU;
+					bool dup = false;
+					for (uint32_t i = 0; i < nseen; i++)
+						dup |= seen[i] == ksp;
+					if (!dup && nseen < 8) {
+						seen[nseen++] = ksp;
+						static uint32_t code[1024];
+						uint32_t got = 0;
+						while (got < 1024) {
+							const uint64_t va = ib + ksp + got * 4ULL;
+							const uint32_t n = static_cast<uint32_t>((0x1000 - (va & 0xFFF)) / 4);
+							if (got + n > 1024 || !vfPpgttRead(root, va, code + got, n))
+								break;
+							got += n;
+						}
+						SYSLOG("ngreen", "ICLKERN: id=%u %s ksp %x (+%05x), %u dwords", id, op == 0x7820 ? "PS" : "VS", ksp, k * 4, got);
+						for (uint32_t i = 0; i < got; i += 8) {
+							SYSLOG("ngreen", "ICLKERN: %x+%03x: %08x %08x %08x %08x %08x %08x %08x %08x", ksp, i * 4, code[i], code[i + 1],
+							       code[i + 2], code[i + 3], code[i + 4], code[i + 5], code[i + 6], code[i + 7]);
+							// stop after an EOT send (Gen12 send/sends with EOT bit 34 of dw1)
+							bool eot = false;
+							for (uint32_t q = i; q < i + 8; q += 4)
+								eot |= ((code[q] & 0x7F) == 0x31 || (code[q] & 0x7F) == 0x32) && !(code[q] & (1U << 29)) && (code[q + 1] & (1U << 2));
+							if (eot && i > 64)
+								break;
+						}
+					}
+				}
+				k += cl;
+			}
+		}
+		// Not in this buffer: follow its chain (second level / continuation).
+		static uint32_t depth = 0;
+		if (hit == ~0U && chain && chain != bb && depth < 2) {
+			depth++;
+			reports--;
+			vfIclNoteHungBatch(id, chain);
+			depth--;
+			return;
+		}
+	}
 	uint32_t lines = 0;
-	for (uint32_t k = 0; k < have && lines < 400;) {
+	for (uint32_t k = from; k < to && lines < 400;) {
 		const uint32_t cl = iclCommandLength(b[k]);
 		if (!cl || k + cl > have)
 			break;

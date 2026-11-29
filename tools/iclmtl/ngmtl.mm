@@ -17,6 +17,7 @@
 #include <mach-o/getsect.h>
 #include <os/log.h>
 #include <pthread.h>
+#include <unistd.h>
 #include <cstring>
 #include <cstdio>
 #include <cstdlib>
@@ -53,6 +54,13 @@ struct Cached {
 // records, which carry the compiler's Gen11 offsets.
 std::unordered_map<const void *, const RelocMap *> gInfoRelocs;
 pthread_mutex_t gLock = PTHREAD_MUTEX_INITIALIZER;
+// Translation dumps: $NGMTL_DUMP, or /var/tmp/ngmtl/dump when it exists
+// (daemons such as WindowServer do not inherit an environment).
+const char *dumpDir() {
+	if (const char *d = getenv("NGMTL_DUMP"))
+		return d;
+	return access("/var/tmp/ngmtl/dump", W_OK) == 0 ? "/var/tmp/ngmtl/dump" : nullptr;
+}
 std::unordered_map<uint64_t, Cached> gCache;
 
 uint64_t fnv1a(const uint8_t *p, size_t n) {
@@ -218,7 +226,7 @@ uint8_t *translate(const uint8_t *orig, const RelocMap **relocsOut) {
 			(*relocs)[r.value + 12] = now;
 		}
 	*relocsOut = relocs;
-	if (const char *dir = getenv("NGMTL_DUMP")) {
+	if (const char *dir = dumpDir()) {
 		char path[1024];
 		const uint64_t key = fnv1a(heap, h.kernelUnpaddedSize);
 		snprintf(path, sizeof(path), "%s/%016llx.g11.krn", dir, static_cast<unsigned long long>(key));
@@ -356,7 +364,7 @@ const std::vector<uint8_t> *translateProgram(const uint8_t *program, uint32_t si
 		// a translation that ended at a page boundary): keep readable slack.
 		g12->reserve(std::max<size_t>(size, g12->size()) * 2 + 4096);
 		os_log(gLog, "ngmtl: %{public}s shader gen11 %u -> gen12 %zu bytes", kind, size, g12->size());
-		if (const char *dir = getenv("NGMTL_DUMP")) {
+		if (const char *dir = dumpDir()) {
 			char path[1024];
 			snprintf(path, sizeof(path), "%s/%s-%016llx.g11.krn", dir, kind, static_cast<unsigned long long>(key));
 			if (FILE *f = fopen(path, "wb")) {
@@ -379,12 +387,20 @@ template <int I>
 uint64_t shaderInit(void *self, void *wa) {
 	const uint64_t r = gOrigInit[I](self, wa);
 	auto *o = static_cast<uint8_t *>(self);
+	// initialize also sums the program sizes into +0x50 (total) and +0x54
+	// (total plus alignment slack), which setupDatabufferSpace reserves in the
+	// instruction heap before writePSState/... copy the programs. Left at the
+	// Gen11 sizes, a draw could start a larger translation near the end of the
+	// 1 MiB heap: the copy ran past it, the kernel read back as zeros and the
+	// RCS hung (WindowServer's 443 KB blend ubershader, ~half the boots).
+	int64_t grown = 0;
 	if (kShaderClasses[I].pixel) {
 		for (int simd = 0; simd < 3; simd++) {
 			auto **program = reinterpret_cast<const uint8_t **>(o + 0xc8 + simd * 8);
 			auto *size = reinterpret_cast<uint32_t *>(o + 0xe0 + simd * 4);
 			if (const auto *g12 = translateProgram(*program, *size, "pixel")) {
 				*program = g12->data();
+				grown += static_cast<int64_t>(g12->size()) - *size;
 				*size = static_cast<uint32_t>(g12->size());
 			}
 		}
@@ -393,9 +409,13 @@ uint64_t shaderInit(void *self, void *wa) {
 		auto *size = reinterpret_cast<uint32_t *>(o + 0x80);
 		if (const auto *g12 = translateProgram(*program, *size, kShaderClasses[I].name)) {
 			*program = g12->data();
+			grown += static_cast<int64_t>(g12->size()) - *size;
 			*size = static_cast<uint32_t>(g12->size());
 		}
 	}
+	for (size_t at : {0x50, 0x54})
+		if (auto *total = reinterpret_cast<uint32_t *>(o + at); *total)
+			*total = static_cast<uint32_t>(*total + grown);
 	return r;
 }
 const Initialize kShaderInit[4] = {shaderInit<0>, shaderInit<1>, shaderInit<2>, shaderInit<3>};
@@ -435,7 +455,7 @@ void translateBuiltins(uint64_t slide) {
 		if (ok && g12.size() > k.size)
 			ok = ngTranslateGen11(p, k.size, g12, err, &text, true);
 		if (!ok || g12.size() > k.size) {
-			if (const char *dir = getenv("NGMTL_DUMP")) {
+			if (const char *dir = dumpDir()) {
 				char path[1024];
 				snprintf(path, sizeof(path), "%s/builtin-%llx.in", dir, k.address);
 				if (FILE *f = fopen(path, "wb")) {

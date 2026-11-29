@@ -294,6 +294,13 @@ void vfDumpResetContext(uint32_t id, mach_vm_address_t getterAddress) {
 					SYSLOG("ngreen", "ICLHUNG: %llx+%03x: %08x %08x %08x %08x %08x %08x %08x %08x", static_cast<unsigned long long>(hb), k * 4,
 					       hw[k], hw[k + 1], hw[k + 2], hw[k + 3], hw[k + 4], hw[k + 5], hw[k + 6], hw[k + 7]);
 			vfIclNoteHungBatch(id, hb);
+			// V407: the context's last breadcrumb is often in the next
+			// submission (its stamp store had not landed): dump that one too.
+			for (uint32_t i = best + 1; best != ~0U && i + 2 < words; i++)
+				if (ring[i] == 0x18800101) {
+					vfIclNoteHungBatch(id, ring[i + 1] | (static_cast<uint64_t>(ring[i + 2] & 0xFFFF) << 32));
+					break;
+				}
 		}
 	}
 	// Producer-redirected semaphore waits (V348) shortly before the head: who
