@@ -42,11 +42,9 @@ Working on macOS Tahoe 26.7 (`25G229`) and 26.7.2 (`25G332`):
 Known issues:
 
 - TGL stack: Metal GPU timestamps (`GPUStartTime`/`GPUEndTime`, `sampleTimestamps`) read 0.
-- The first decoded frame after boot can come out black.
 - Only macOS Tahoe is supported. On a minor update the kext checks the
   IOAcceleratorFamily2 layout it depends on and boots without acceleration if it
   changed. Tested on `25G229` and `25G332`.
-- Occasional GuC context resets on the video engine under long encode runs.
 
 ## Requirements
 
