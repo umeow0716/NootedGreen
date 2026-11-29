@@ -43,9 +43,15 @@ struct KernelHeader { // iOpenCL::SKernelBinaryHeaderGen9
 #pragma pack(pop)
 static_assert(sizeof(KernelHeader) == 40, "header");
 
+using RelocMap = std::unordered_map<uint32_t, uint32_t>; // Gen11 -> Gen12 relocated immediate offset
 struct Cached {
 	uint8_t *binary; // translated copy, or nullptr when the original is used
+	const RelocMap *relocs; // relocation table offsets of the translation
 };
+// Decoded binary info (CHAL_DECODED_BINARY_INFO) -> relocation map of the
+// translation decoded into it; compute pipelines patch Apple's own relocation
+// records, which carry the compiler's Gen11 offsets.
+std::unordered_map<const void *, const RelocMap *> gInfoRelocs;
 pthread_mutex_t gLock = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_map<uint64_t, Cached> gCache;
 
@@ -56,27 +62,97 @@ uint64_t fnv1a(const uint8_t *p, size_t n) {
 	return h;
 }
 
-// Patch tokens that hold kernel heap offsets would need remapping; none of the
-// compiler outputs seen so far set them, so refuse kernels that do.
-bool offsetsSafe(const uint8_t *list, uint32_t size) {
+// Patch tokens holding kernel heap offsets, remapped to the translation:
+// THREAD_PAYLOAD (22) skip offsets, the symbol table (53: functions of the
+// kernel or of a dynamic library) and the relocation table (54: 32-bit
+// immediates the driver patches with function addresses).
+constexpr uint32_t kThreadPayload = 22, kSymbolTable = 53, kRelocationTable = 54;
+constexpr size_t kSymbolEntry = 12 + 1024, kRelocationEntry = 8 + 1024;
+
+struct OffsetRef {
+	uint32_t at;     // byte position in the patch list
+	uint32_t value;  // Gen11 offset to map
+	enum Kind { Plain, SymbolSize, Immediate } kind;
+	uint32_t symbol; // SymbolSize: patch list position of the symbol's offset
+};
+
+bool collectOffsets(const uint8_t *list, uint32_t size, uint32_t codeSize, std::vector<OffsetRef> &refs) {
+	auto rd = [&](uint32_t at) {
+		uint32_t v;
+		memcpy(&v, list + at, 4);
+		return v;
+	};
 	for (uint32_t q = 0; q + 8 <= size;) {
-		uint32_t token, tokenSize;
-		memcpy(&token, list + q, 4);
-		memcpy(&tokenSize, list + q + 4, 4);
+		const uint32_t token = rd(q), tokenSize = rd(q + 4);
 		if (tokenSize < 8 || q + tokenSize > size)
 			return false;
-		if (token == 22 && tokenSize >= 8 + 14 * 4) { // THREAD_PAYLOAD skip offsets
-			uint32_t skip[2];
-			memcpy(skip, list + q + 8 + 12 * 4, 8);
-			if (skip[0] || skip[1])
+		const uint32_t body = q + 8, end = q + tokenSize;
+		if (token == kThreadPayload && tokenSize >= 8 + 14 * 4) {
+			for (uint32_t f = 12; f < 14; f++)
+				if (rd(body + f * 4))
+					refs.push_back({body + f * 4, rd(body + f * 4), OffsetRef::Plain, 0});
+		} else if (token == kSymbolTable || token == kRelocationTable) {
+			const size_t entry = token == kSymbolTable ? kSymbolEntry : kRelocationEntry;
+			if (end - body < 4 || 4 + rd(body) * entry > end - body)
 				return false;
+			for (uint32_t i = 0, n = rd(body); i < n; i++) {
+				const uint32_t e = body + 4 + i * static_cast<uint32_t>(entry);
+				if (token == kSymbolTable) {
+					const uint32_t off = rd(e + 4), len = rd(e + 8);
+					if (off > codeSize || len > codeSize - off)
+						return false;
+					refs.push_back({e + 4, off, OffsetRef::Plain, 0});
+					refs.push_back({e + 8, off + len, OffsetRef::SymbolSize, e + 4});
+				} else {
+					const uint32_t off = rd(e + 4);
+					if (off < 12 || off + 4 > codeSize)
+						return false;
+					refs.push_back({e + 4, off - 12, OffsetRef::Immediate, 0});
+				}
+			}
 		}
 		q += tokenSize;
 	}
 	return true;
 }
 
-uint8_t *translate(const uint8_t *orig) {
+// Writes the Gen12 offsets into a copy of the patch list. Marked offsets map to
+// the no-op marker in front of their instruction; a relocated immediate is in
+// the instruction after it (checked against the Gen11 placeholder value).
+bool remapOffsets(const uint8_t *gen11, const std::vector<uint8_t> &g12, const std::vector<OffsetRef> &refs,
+                  const std::vector<uint32_t> &offsets, const std::vector<uint32_t> &mapped, std::vector<uint8_t> &patch,
+                  std::string &err) {
+	auto map = [&](uint32_t v) { return mapped[std::find(offsets.begin(), offsets.end(), v) - offsets.begin()]; };
+	for (const auto &r : refs) {
+		uint32_t v = map(r.value);
+		if (r.kind == OffsetRef::SymbolSize) {
+			uint32_t start;
+			memcpy(&start, patch.data() + r.symbol, 4);
+			v -= start;
+		} else if (r.kind == OffsetRef::Immediate) {
+			uint32_t want;
+			memcpy(&want, gen11 + r.value + 12, 4);
+			uint32_t at = v + 16, found = ~0U;
+			for (int k = 0; k < 4 && found == ~0U && at + 16 <= g12.size(); k++) {
+				uint32_t dw0, imm;
+				memcpy(&dw0, g12.data() + at, 4);
+				memcpy(&imm, g12.data() + at + 12, 4);
+				if (!(dw0 & (1U << 29)) && imm == want)
+					found = at;
+				at += (dw0 & (1U << 29)) ? 8 : 16;
+			}
+			if (found == ~0U) {
+				err = "relocated immediate not found";
+				return false;
+			}
+			v = found + 12;
+		}
+		memcpy(patch.data() + r.at, &v, 4);
+	}
+	return true;
+}
+
+uint8_t *translate(const uint8_t *orig, const RelocMap **relocsOut) {
 	KernelHeader h;
 	memcpy(&h, orig, sizeof(h));
 	const uint8_t *heap = orig + sizeof(h) + h.nameSize;
@@ -88,13 +164,21 @@ uint8_t *translate(const uint8_t *orig) {
 		             h.kernelUnpaddedSize, h.kernelHeapSize);
 		return nullptr;
 	}
-	if (!offsetsSafe(list, h.patchListSize)) {
-		os_log_error(gLog, "ngmtl: %{public}.*s: kernel offset tokens; left untranslated", static_cast<int>(h.nameSize), name);
+	std::vector<uint8_t> patch(list, list + h.patchListSize);
+	std::vector<OffsetRef> refs;
+	if (!collectOffsets(list, h.patchListSize, h.kernelUnpaddedSize, refs)) {
+		os_log_error(gLog, "ngmtl: %{public}.*s: bad patch list; left untranslated", static_cast<int>(h.nameSize), name);
 		return nullptr;
 	}
+	std::vector<uint32_t> offsets;
+	for (const auto &r : refs)
+		if (std::find(offsets.begin(), offsets.end(), r.value) == offsets.end())
+			offsets.push_back(r.value);
+	std::vector<uint32_t> mapped = offsets;
 	std::vector<uint8_t> g12;
 	std::string err;
-	if (!ngTranslateGen11(heap, h.kernelUnpaddedSize, g12, err)) {
+	if (!ngTranslateGen11(heap, h.kernelUnpaddedSize, g12, err, nullptr, false, mapped.empty() ? nullptr : &mapped) ||
+	    !remapOffsets(heap, g12, refs, offsets, mapped, patch, err)) {
 		os_log_error(gLog, "ngmtl: %{public}.*s: translation failed: %{public}s", static_cast<int>(h.nameSize), name, err.c_str());
 		char path[1024];
 		snprintf(path, sizeof(path), "/var/tmp/ngmtl/fail-kernel-%.*s.g11.krn", static_cast<int>(std::min<uint32_t>(h.nameSize, 160)), name);
@@ -122,9 +206,18 @@ uint8_t *translate(const uint8_t *orig) {
 	w += h.nameSize;
 	memcpy(w, g12.data(), g12.size());
 	w += heapSize;
-	memcpy(w, heap + h.kernelHeapSize, rest + h.patchListSize);
+	memcpy(w, heap + h.kernelHeapSize, rest);
+	memcpy(w + rest, patch.data(), h.patchListSize);
 	os_log(gLog, "ngmtl: %{public}.*s: gen11 %u -> gen12 %zu bytes", static_cast<int>(h.nameSize), name, h.kernelUnpaddedSize,
 	       g12.size());
+	auto *relocs = new RelocMap;
+	for (const auto &r : refs)
+		if (r.kind == OffsetRef::Immediate) {
+			uint32_t now;
+			memcpy(&now, patch.data() + r.at, 4);
+			(*relocs)[r.value + 12] = now;
+		}
+	*relocsOut = relocs;
 	if (const char *dir = getenv("NGMTL_DUMP")) {
 		char path[1024];
 		const uint64_t key = fnv1a(heap, h.kernelUnpaddedSize);
@@ -136,6 +229,16 @@ uint8_t *translate(const uint8_t *orig) {
 		snprintf(path, sizeof(path), "%s/%016llx.g12.krn", dir, static_cast<unsigned long long>(key));
 		if (FILE *f = fopen(path, "wb")) {
 			fwrite(g12.data(), 1, g12.size(), f);
+			fclose(f);
+		}
+		snprintf(path, sizeof(path), "%s/%016llx.bin", dir, static_cast<unsigned long long>(key));
+		if (FILE *f = fopen(path, "wb")) {
+			fwrite(orig, 1, sizeof(h) + h.nameSize + h.kernelHeapSize + rest + h.patchListSize, f);
+			fclose(f);
+		}
+		snprintf(path, sizeof(path), "%s/%016llx.t.bin", dir, static_cast<unsigned long long>(key));
+		if (FILE *f = fopen(path, "wb")) {
+			fwrite(out, 1, total, f);
 			fclose(f);
 		}
 	}
@@ -172,12 +275,18 @@ extern "C" uint64_t ngDecodeKernelBinary(const void *header, void *device, void 
 	pthread_mutex_lock(&gLock);
 	auto it = gCache.find(key);
 	uint8_t *use;
+	const RelocMap *relocs = nullptr;
 	if (it != gCache.end()) {
 		use = it->second.binary;
+		relocs = it->second.relocs;
 	} else {
-		use = translate(orig);
-		gCache[key] = {use};
+		use = translate(orig, &relocs);
+		gCache[key] = {use, relocs};
 	}
+	if (relocs && !relocs->empty())
+		gInfoRelocs[info] = relocs;
+	else
+		gInfoRelocs.erase(info);
 	pthread_mutex_unlock(&gLock);
 	const uint64_t ok = ngOrigDecodeKernelBinary(use ? use : header, device, info, stats);
 	// decodeCompilerOutput finds the next SIMD variant's header at this one +
@@ -565,6 +674,99 @@ void hookSliceCompatible() {
 	gOrigSliceCompatible = method_setImplementation(m, reinterpret_cast<IMP>(ngSliceCompatible));
 }
 
+// hwCLCaps[0] is the hardware thread count of the ICL configuration Apple's
+// driver sees (8 subslices x 8 EUs x 7 = 448). It sizes the per-thread private
+// memory and scratch buffers, indexed by the thread's FFTID, and MEDIA_VFE_STATE's
+// thread limit. Gen12LP FFTIDs reach 6 DSS x 16 EUs x 7 = 672: threads past 448
+// wrote stacks (function calls) beyond the buffer and faulted.
+constexpr uint32_t kGen12HwThreads = 6 * 16 * 7;
+IMP gOrigInitDevice;
+
+uintptr_t ngInitDevice(id self, SEL sel, void *a, void *b) {
+	const uintptr_t r = reinterpret_cast<uintptr_t (*)(id, SEL, void *, void *)>(gOrigInitDevice)(self, sel, a, b);
+	if (Ivar caps = class_getInstanceVariable(object_getClass(self), "hwCLCaps")) {
+		auto *threads = reinterpret_cast<uint32_t *>(reinterpret_cast<uint8_t *>((__bridge void *)self) + ivar_getOffset(caps));
+		if (*threads && *threads < kGen12HwThreads) {
+			os_log(gLog, "ngmtl: hardware threads %u -> %u", *threads, kGen12HwThreads);
+			*threads = kGen12HwThreads;
+		}
+	}
+	return r;
+}
+
+void hookThreadCount() {
+	Class cls = objc_getClass("MTLIGAccelDevice");
+	Method m = cls ? class_getInstanceMethod(cls, sel_registerName("initializeDevice:sharedRef:")) : nullptr;
+	if (!m) {
+		os_log_error(gLog, "ngmtl: -[MTLIGAccelDevice initializeDevice:sharedRef:] missing; private memory sized for ICL");
+		return;
+	}
+	gOrigInitDevice = method_setImplementation(m, reinterpret_cast<IMP>(ngInitDevice));
+}
+
+// Compute relocations: -[MTLIGComputePipelineState patchInstructionStateHeap]
+// writes symbol addresses at offsets from Apple's relocation records (the
+// compiler's Gen11 offsets), not from the kernel's patch list. Before it runs,
+// move each record to the main kernel's translated offset. Record: list node
+// of mRelocationMap[mSIMDSelect], offset at +0x43c (25G332 driver). Its site
+// base (+0x844) is where the main kernel landed in the fixed heap, not 0;
+// records are only made for main kernel sites (function libraries'
+// relocations go through their patch lists).
+constexpr size_t kNodeNext = 8, kNodeOffset = 0x43c;
+IMP gOrigPatchISH;
+std::unordered_map<const void *, uint32_t> gRemappedNodes; // node -> offset we wrote
+
+ptrdiff_t ivarOffset(id obj, const char *name) {
+	Ivar iv = class_getInstanceVariable(object_getClass(obj), name);
+	return iv ? ivar_getOffset(iv) : -1;
+}
+
+void ngPatchISH(id self, SEL sel) {
+	const ptrdiff_t mapAt = ivarOffset(self, "mRelocationMap"), simdAt = ivarOffset(self, "mSIMDSelect"),
+	                binAt = ivarOffset(self, "chalDecodedKernelBinaries");
+	auto *o = reinterpret_cast<uint8_t *>((__bridge void *)self);
+	if (mapAt >= 0 && simdAt >= 0 && binAt >= 0) {
+		pthread_mutex_lock(&gLock);
+		const RelocMap *main = nullptr;
+		for (int i = 0; i < 3 && !main; i++) {
+			auto it = gInfoRelocs.find(*reinterpret_cast<void **>(o + binAt + 8 * i));
+			if (it != gInfoRelocs.end())
+				main = it->second;
+		}
+		const uint32_t simd = *reinterpret_cast<uint32_t *>(o + simdAt);
+		auto *head = o + mapAt + simd * 24;
+		unsigned moved = 0, missing = 0;
+		for (auto *n = *reinterpret_cast<uint8_t **>(head + kNodeNext); main && n && n != head; n = *reinterpret_cast<uint8_t **>(n + kNodeNext)) {
+			auto *offset = reinterpret_cast<uint32_t *>(n + kNodeOffset);
+			auto done = gRemappedNodes.find(n);
+			if (done != gRemappedNodes.end() && done->second == *offset)
+				continue;
+			auto r = main->find(*offset);
+			if (r == main->end()) {
+				missing++;
+				continue;
+			}
+			*offset = r->second;
+			gRemappedNodes[n] = r->second;
+			moved++;
+		}
+		pthread_mutex_unlock(&gLock);
+		if (moved || missing)
+			os_log_with_type(gLog, missing ? OS_LOG_TYPE_ERROR : OS_LOG_TYPE_DEFAULT, "ngmtl: compute relocations moved %u, unknown %u", moved, missing);
+	}
+	reinterpret_cast<void (*)(id, SEL)>(gOrigPatchISH)(self, sel);
+}
+
+void hookComputeRelocations() {
+	Class cls = objc_getClass("MTLIGComputePipelineState");
+	Method m = cls ? class_getInstanceMethod(cls, sel_registerName("patchInstructionStateHeap")) : nullptr;
+	if (!m) {
+		os_log_error(gLog, "ngmtl: -[MTLIGComputePipelineState patchInstructionStateHeap] missing; function calls stay unpatched");
+		return;
+	}
+	gOrigPatchISH = method_setImplementation(m, reinterpret_cast<IMP>(ngPatchISH));
+}
+
 void hookDeviceSwitches() {
 	Class cls = objc_getClass("MTLIGAccelDevice");
 	Method m = cls ? class_getInstanceMethod(cls, sel_registerName("parsePropertyListFile")) : nullptr;
@@ -729,6 +931,8 @@ __attribute__((constructor)) static void ngmtlInit() {
 	hookDeviceSwitches();
 	hookHwInfoRevision(apple);
 	hookSliceCompatible();
+	hookThreadCount();
+	hookComputeRelocations();
 	hookSurfaceStates();
 	auto *target = static_cast<uint8_t *>(dlsym(apple, kDecodeSymbol));
 	if (!target || memcmp(target, kPrologue, sizeof(kPrologue))) {

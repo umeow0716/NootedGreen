@@ -441,6 +441,10 @@ namespace {
 		// dword of the closest preceding MI_NOOP: the 3D state commands in
 		// between move back one dword (applied after all other edits).
 		uint32_t lastNoop = ~0U;
+		uint32_t vfeAt = ~0U; // the last MEDIA_VFE_STATE
+		bool unfused = false;
+		// Translator marker of kernels that call functions (kNgCallMarker).
+		static constexpr uint32_t kCallMarker[2] = {0x80030061, 0x7f050220};
 		uint32_t teShift[4][2];
 		uint32_t teShiftCount = 0;
 
@@ -768,7 +772,8 @@ namespace {
 			const uint32_t room = allowTable ? 4096 - static_cast<uint32_t>((va & 0xFFF) / 4) : 4;
 			if (!vfPpgttRead(root, va, kernel, room))
 				return refuse("kernel unmapped", at);
-			if (!memcmp(kernel, kMarker, sizeof(kMarker)) || (room >= 4 && !memcmp(kernel, kOldMarker, sizeof(kOldMarker))))
+			if (!memcmp(kernel, kMarker, sizeof(kMarker)) || !memcmp(kernel, kCallMarker, sizeof(kCallMarker)) ||
+			    (room >= 4 && !memcmp(kernel, kOldMarker, sizeof(kOldMarker))))
 				return true;
 			if (allowTable) {
 				bool translated = false;
@@ -847,6 +852,7 @@ namespace {
 						proc_selfname(self, sizeof(self));
 						SYSLOG("ngreen", "ICLSCRATCH: %s ctx=%u VFE %08x %08x %08x %08x", self, id, batch[k + 1], batch[k + 2], batch[k + 3], batch[k + 4]);
 					}
+					vfeAt = k;
 				}
 				if (op == 0x782A)
 					sawBtp = true;
@@ -1020,6 +1026,26 @@ namespace {
 					if (!dynamicBase || !vfPpgttRead(root, dynamicBase + iddStart + (batch[k + 1] & 0x3F) * 32, idd, 8))
 						return refuse("interface descriptor unreadable", k);
 					kernels++;
+					// Gen12LP fuses EU thread pairs (VFE DW3 bit 6 = 0): an indirect
+					// call takes one thread's target for both threads of a pair, so
+					// Metal function pointers ran the wrong function on odd threads.
+					// Gen11 code has no fused-call workaround: kernels that call
+					// functions (the translator's call marker) run unfused. Fusion
+					// stays on otherwise: unfused dispatch halves compute throughput.
+					uint32_t head[2] {};
+					if (instructionBase && vfPpgttRead(root, instructionBase + (idd[0] & ~0x3FU), head, 2) &&
+					    head[0] == kCallMarker[0] && head[1] == kCallMarker[1]) {
+						if (vfeAt == ~0U) {
+							static uint32_t noVfe = 0;
+							const uint32_t n = ++noVfe;
+							if (!(n & (n - 1)))
+								SYSLOG("ngreen", "ICLFUSE: ctx=%u kernel %x calls functions but the batch has no VFE state (#%u)", id, idd[0], n);
+						} else if (!(batch[vfeAt + 3] & 0x40) && !unfused) {
+							unfused = true;
+							if (!rewrite(vfeAt + 3, batch[vfeAt + 3] | 0x40))
+								return false;
+						}
+					}
 					if (surfaceBase) {
 						// A8_UNORM compute bindings (EXPERIMENT exp&128: bind as R8_UNORM).
 						static uint32_t a8Logs = 0;

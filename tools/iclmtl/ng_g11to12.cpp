@@ -455,26 +455,97 @@ std::string diagText(iga_context_t ctx) {
 
 } // namespace
 
-std::string ngTranslateText(const std::string &gen11, bool dropDbg0, const std::vector<int> &markBefore) {
+// Gen11 function calls and returns (IGC's SKL "jmpi" form, fixed distances
+// for uncompacted 16-byte instructions, post-increment jmpi):
+//   call: add rX=-ip+rT; add rX+=-64; add rR=ip+0x20; jmpi rX
+//   ret:  add rX=-ip+rX; add rX+=-48; jmpi rX
+// Gen12's jmpi is pre-increment and IGA lays the code out anew, so the
+// constants become sentinels (kNgJumpSentinel/kNgReturnSentinel | n) that
+// ngTranslateGen11 replaces with the assembled distances.
+constexpr uint32_t kNgJumpSentinel = 0x4E4C0000, kNgReturnSentinel = 0x4E4D0000;
+
+struct JumpGroup {
+	size_t lines = 0;
+	std::string text;
+};
+
+JumpGroup jumpGroup(const std::vector<std::string> &lines, size_t i, unsigned n) {
+	static const std::regex negIp(R"(^\s*\(W\)\s+add\s+\(1\|M0\)\s+(r\d+)\.0<1>:ud\s+-ip<0;1,0>:ud\s+(r\d+)\.0<0;1,0>:ud\s*$)");
+	static const std::regex adjust(R"(^\s*\(W\)\s+add\s+\(1\|M0\)\s+(r\d+)\.0<1>:ud\s+(r\d+)\.0<0;1,0>:ud\s+(-\d+):d\s*$)");
+	static const std::regex retIp(R"(^\s*\(W\)\s+add\s+\(1\|M0\)\s+(r\d+)\.0<1>:ud\s+ip<0;1,0>:ud\s+0x20:ud\s*$)");
+	static const std::regex jmpi(R"(^\s*\(W\)\s+jmpi\s+(r\d+)\.0\s*$)");
+	auto line = [&](size_t k) { return k < lines.size() ? trimRight(stripComment(lines[k])) : std::string(); };
+	std::smatch a, b, c, d;
+	const std::string l0 = line(i), l1 = line(i + 1), l2 = line(i + 2), l3 = line(i + 3);
+	if (!std::regex_match(l0, a, negIp) || !std::regex_match(l1, b, adjust) || b[1] != a[1] || b[2] != a[1])
+		return {};
+	char sentinel[16];
+	snprintf(sentinel, sizeof(sentinel), "0x%08X", kNgJumpSentinel | n);
+	const std::string x = a[1], first = "(W)     add (1|M0)               " + x + ".0<1>:ud    -ip<0;1,0>:ud     " + a[2].str() +
+	                                    ".0<0;1,0>:ud {NoCompact}\n(W)     add (1|M0)               " + x + ".0<1>:ud    " + x +
+	                                    ".0<0;1,0>:ud    " + sentinel + ":d {NoCompact}\n";
+	if (b[3] == "-64" && std::regex_match(l2, c, retIp) && std::regex_match(l3, d, jmpi) && d[1] == x && c[1] != x) {
+		snprintf(sentinel, sizeof(sentinel), "0x%08X", kNgReturnSentinel | n);
+		return {4, first + "(W)     add (1|M0)               " + c[1].str() + ".0<1>:ud    ip<0;1,0>:ud      " + sentinel +
+		               ":ud {NoCompact}\n(W)     jmpi                                 " + x + ".0 {NoCompact}"};
+	}
+	if (b[3] == "-48" && a[2] == x && std::regex_match(l2, d, jmpi) && d[1] == x)
+		return {3, first + "(W)     jmpi                                 " + x + ".0 {NoCompact}"};
+	return {};
+}
+
+std::string ngTranslateText(const std::string &gen11, bool dropDbg0, const std::vector<int> &markBefore, int keepInstructions) {
 	std::vector<std::string> lines;
 	std::stringstream ss(gen11);
 	for (std::string l; std::getline(ss, l);)
 		lines.push_back(l);
+	static const std::regex labelLine(R"(^\s*L\d+:\s*$)");
+	auto isInstruction = [&](const std::string &l) {
+		return !std::regex_match(l, labelLine) && l.find_first_not_of(" \t") != std::string::npos;
+	};
 	size_t lastEot = std::string::npos;
 	for (size_t i = 0; i < lines.size(); i++)
 		if (lines[i].find("EOT") != std::string::npos)
 			lastEot = i;
-	if (lastEot != std::string::npos)
-		lines.resize(lastEot + 1); // drop padding decoded past the final EOT
+	// Drop padding decoded past the final EOT, but keep functions placed after
+	// it (instructions up to keepInstructions are referenced by offset).
+	size_t keep = lastEot == std::string::npos ? lines.size() : lastEot + 1;
+	for (size_t i = 0, n = 0; i < lines.size(); i++)
+		if (isInstruction(lines[i]) && static_cast<int>(n++) < keepInstructions)
+			keep = std::max(keep, i + 1);
+	lines.resize(std::min(keep, lines.size()));
 	Ctx ctx(lines);
 	// Marker the kernel driver checks before it lets a kernel run on Gen12 (kNgMarker).
 	std::string out = "(W)     mov (8|M0)               r127.0<1>:f   r127.0<8;8,1>:f {Compacted}\n";
 	static const std::regex dbg0(R"(^\s*\(W\)\s+mov\s+\(1\|M0\)\s+dbg0\.0<1>:ud\s+0:\w+.*)");
-	static const std::regex labelLine(R"(^\s*L\d+:\s*$)");
+	static const std::regex usesIp(R"((^|[^\w.])-?ip([^\w]|$))");
 	int instruction = 0;
+	unsigned jumps = 0;
+	bool calls = false;
 	for (size_t i = 0; i < lines.size(); i++) {
-		const bool isInst = !std::regex_match(lines[i], labelLine) && lines[i].find_first_not_of(" \t") != std::string::npos;
+		const bool isInst = isInstruction(lines[i]);
 		if (isInst) {
+			JumpGroup g = jumpGroup(lines, i, jumps);
+			if (g.lines) {
+				if (jumps++ >= 0x10000)
+					throw Fail {"too many calls"};
+				calls |= g.lines == 4;
+				for (size_t m = 0; m < markBefore.size(); m++)
+					if (markBefore[m] > instruction && markBefore[m] < instruction + static_cast<int>(g.lines))
+						throw Fail {"offset inside a call sequence"};
+				for (size_t m = 0; m < markBefore.size(); m++)
+					if (markBefore[m] == instruction) {
+						char mark[96];
+						snprintf(mark, sizeof(mark), "(W)     mov (1|M0)               null<1>:ud    0x%08X:ud\n", 0x4E470000U + static_cast<unsigned>(m));
+						out += mark;
+					}
+				out += g.text + "\n";
+				instruction += static_cast<int>(g.lines);
+				i += g.lines - 1;
+				continue;
+			}
+			if (std::regex_search(stripComment(lines[i]), usesIp))
+				throw Fail {"unsupported ip use: " + trimRight(lines[i])};
 			for (size_t m = 0; m < markBefore.size(); m++)
 				if (markBefore[m] == instruction) {
 					char mark[96];
@@ -488,6 +559,10 @@ std::string ngTranslateText(const std::string &gen11, bool dropDbg0, const std::
 		ctx.line(static_cast<int>(i));
 		out += convert(lines[i], ctx) + "\n";
 	}
+	// Kernels that call functions get the :ud marker variant (kNgCallMarker):
+	// the kernel driver then dispatches them unfused (see the header).
+	if (calls)
+		out.replace(0, out.find('\n'), "(W)     mov (8|M0)               r127.0<1>:ud  r127.0<8;8,1>:ud {Compacted}");
 	return out;
 }
 
@@ -505,6 +580,7 @@ bool ngTranslateGen11(const void *in, size_t inLen, std::vector<uint8_t> &out, s
 			throw Fail {"gen11 disassembly: " + diagText(c11)};
 		// Instruction index of each requested Gen11 offset (compacted = 8 bytes).
 		std::vector<int> marks;
+		int keep = 0;
 		if (offsets)
 			for (uint32_t want : *offsets) {
 				const auto *b = static_cast<const uint8_t *>(in);
@@ -518,9 +594,11 @@ bool ngTranslateGen11(const void *in, size_t inLen, std::vector<uint8_t> &out, s
 				}
 				if (at != want)
 					throw Fail {"offset " + std::to_string(want) + " is not an instruction boundary"};
-				marks.push_back(index);
+				// The end of the code has no instruction to mark; it maps to the end.
+				marks.push_back(want == inLen ? -1 : index);
+				keep = std::max(keep, want == inLen ? index : index + 1);
 			}
-		const std::string g12 = ngTranslateText(text, dropDbg0, marks);
+		const std::string g12 = ngTranslateText(text, dropDbg0, marks, keep);
 		if (gen12Text)
 			*gen12Text = g12;
 		iga_assemble_options_t aopts = IGA_ASSEMBLE_OPTIONS_INIT();
@@ -529,17 +607,69 @@ bool ngTranslateGen11(const void *in, size_t inLen, std::vector<uint8_t> &out, s
 		uint32_t size = 0;
 		if (iga_context_assemble(c12, &aopts, g12.c_str(), &bits, &size) != IGA_SUCCESS || !bits)
 			throw Fail {"gen12 assembly: " + diagText(c12)};
-		if (size < sizeof(kNgMarker) || memcmp(bits, kNgMarker, sizeof(kNgMarker)))
-			throw Fail {"marker not encoded as expected"};
+		if (size < sizeof(kNgMarker) || !ngIsMarker(bits)) {
+			char hex[64];
+			const uint8_t *b = static_cast<const uint8_t *>(bits);
+			snprintf(hex, sizeof(hex), "%02x %02x %02x %02x %02x %02x %02x %02x", b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]);
+			throw Fail {std::string("marker not encoded as expected: ") + hex};
+		}
 		out.assign(static_cast<uint8_t *>(bits), static_cast<uint8_t *>(bits) + size);
-		for (size_t m = 0; offsets && m < offsets->size(); m++) {
-			uint32_t found = ~0U;
-			for (uint32_t at = 0; at + 16 <= size && found == ~0U; at += 8) {
-				uint32_t imm;
-				memcpy(&imm, out.data() + at + 12, 4);
-				if (imm == 0x4E470000U + m && (out[at] & 0x7F) == 0x61)
-					found = at;
+		// Instruction starts of the Gen12 code (bit 29: compacted, 8 bytes).
+		std::vector<uint32_t> starts;
+		for (uint32_t at = 0; at + 8 <= size;) {
+			starts.push_back(at);
+			uint32_t dw0;
+			memcpy(&dw0, out.data() + at, 4);
+			at += (dw0 & (1U << 29)) ? 8 : 16;
+		}
+		auto opcode = [&](uint32_t at) { return out[at] & 0x7F; };
+		auto full = [&](uint32_t at) {
+			uint32_t dw0;
+			memcpy(&dw0, out.data() + at, 4);
+			return !(dw0 & (1U << 29)) && at + 16 <= size;
+		};
+		auto imm = [&](uint32_t at) {
+			uint32_t v;
+			memcpy(&v, out.data() + at + 12, 4);
+			return v;
+		};
+		auto setImm = [&](uint32_t at, int32_t v) { memcpy(out.data() + at + 12, &v, 4); };
+		// Call/return distances (Gen12 jmpi: target = jmpi IP + src).
+		constexpr uint8_t kAdd = 0x40, kJmpi = 0x20, kMov = 0x61;
+		for (size_t k = 0; k < starts.size(); k++) {
+			const uint32_t at = starts[k];
+			if (!full(at) || opcode(at) != kAdd || (imm(at) & 0xFFFF0000U) != kNgJumpSentinel)
+				continue;
+			const uint32_t n = imm(at) & 0xFFFF;
+			if (k == 0 || !full(starts[k - 1]) || opcode(starts[k - 1]) != kAdd || starts[k - 1] + 16 != at)
+				throw Fail {"call sequence layout"};
+			const uint32_t ip0 = starts[k - 1];
+			uint32_t ret = ~0U, jump = ~0U;
+			for (size_t j = k + 1; j < starts.size() && j <= k + 8 && jump == ~0U; j++) {
+				const uint32_t p = starts[j];
+				if (full(p) && opcode(p) == kAdd && imm(p) == (kNgReturnSentinel | n))
+					ret = p;
+				else if (full(p) && opcode(p) == kJmpi)
+					jump = p;
 			}
+			if (jump == ~0U)
+				throw Fail {"call sequence jmpi not found"};
+			setImm(at, static_cast<int32_t>(ip0) - static_cast<int32_t>(jump));
+			if (ret != ~0U)
+				setImm(ret, static_cast<int32_t>(jump + 16) - static_cast<int32_t>(ret));
+		}
+		for (uint32_t at : starts)
+			if (full(at) && opcode(at) == kAdd && ((imm(at) & 0xFFFF0000U) == kNgJumpSentinel || (imm(at) & 0xFFFF0000U) == kNgReturnSentinel))
+				throw Fail {"call sequence sentinel left"};
+		for (size_t m = 0; offsets && m < offsets->size(); m++) {
+			if (marks[m] < 0) {
+				(*offsets)[m] = size;
+				continue;
+			}
+			uint32_t found = ~0U;
+			for (uint32_t at : starts)
+				if (found == ~0U && full(at) && opcode(at) == kMov && imm(at) == 0x4E470000U + m)
+					found = at;
 			if (found == ~0U)
 				throw Fail {"offset marker not found"};
 			(*offsets)[m] = found;

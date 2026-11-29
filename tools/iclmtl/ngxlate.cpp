@@ -14,7 +14,13 @@ int main(int argc, char **argv) {
 	std::vector<uint8_t> in((std::istreambuf_iterator<char>(f)), {});
 	std::vector<uint8_t> out;
 	std::string err, text;
-	if (!ngTranslateGen11(in.data(), in.size(), out, err, &text, getenv("NGX_DROPDBG0") != nullptr)) {
+	// NGX_OFFSETS=0xa28,0xb28: Gen11 offsets to map (printed as gen11 -> gen12).
+	std::vector<uint32_t> offsets, given;
+	if (const char *o = getenv("NGX_OFFSETS"))
+		for (char *end; *o; o = *end ? end + 1 : end)
+			offsets.push_back(static_cast<uint32_t>(strtoul(o, &end, 0)));
+	given = offsets;
+	if (!ngTranslateGen11(in.data(), in.size(), out, err, &text, getenv("NGX_DROPDBG0") != nullptr, offsets.empty() ? nullptr : &offsets)) {
 		fprintf(stderr, "%s: %s\n", argv[1], err.c_str());
 		if (argc > 3)
 			std::ofstream(argv[3]) << text;
@@ -24,5 +30,7 @@ int main(int argc, char **argv) {
 	if (argc > 3)
 		std::ofstream(argv[3]) << text;
 	printf("%zu -> %zu bytes\n", in.size(), out.size());
+	for (size_t i = 0; i < offsets.size(); i++)
+		printf("  0x%x -> 0x%x\n", given[i], offsets[i]);
 	return 0;
 }

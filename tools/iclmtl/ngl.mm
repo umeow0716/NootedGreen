@@ -118,7 +118,7 @@ uint64_t fnv1a(const uint8_t *p, size_t n) {
 void translateOutput(uint8_t *output, const char *kind) {
 	auto **bin = reinterpret_cast<uint8_t **>(output);
 	auto *size = reinterpret_cast<uint32_t *>(output + 8);
-	if (!*bin || *size < 16 || !memcmp(*bin, kNgMarker, sizeof(kNgMarker)))
+	if (!*bin || *size < 16 || ngIsMarker(*bin))
 		return;
 	const uint64_t key = fnv1a(*bin, *size);
 	pthread_mutex_lock(&gLock);
@@ -241,7 +241,7 @@ uint64_t clDecode(uint8_t *info, void *shared, void **out, void *scope) {
 	// state heaps (+0x10/+0x14/+0x18); user programs carry 4 more bytes after it.
 	const uint32_t listAt = heap + *reinterpret_cast<uint32_t *>(info + 0x10) + *reinterpret_cast<uint32_t *>(info + 0x14) +
 	                        *reinterpret_cast<uint32_t *>(info + 0x18);
-	if (data && heap >= 16 && listAt <= total && patch <= total - listAt && memcmp(data, kNgMarker, sizeof(kNgMarker))) {
+	if (data && heap >= 16 && listAt <= total && patch <= total - listAt && !ngIsMarker(data)) {
 		const uint64_t key = fnv1a(data, total);
 		pthread_mutex_lock(&gLock);
 		std::vector<uint8_t> *use;
@@ -334,7 +334,7 @@ extern "C" void ngGlEnsureBuiltins() {
 		unsigned done = 0;
 		for (const auto &k : kBuiltinKernels) {
 			auto *p = reinterpret_cast<uint8_t *>(k.address + gSlide);
-			if (!memcmp(p, kNgMarker, sizeof(kNgMarker))) {
+			if (ngIsMarker(p)) {
 				done++;
 				continue;
 			}
