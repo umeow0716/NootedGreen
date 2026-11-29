@@ -7,6 +7,7 @@
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/graphics/IOGraphicsTypes.h>
+#include <IOKit/pci/IOPCIDevice.h>
 #include <kern/sched_prim.h>
 
 // V399: the hardware cursor WindowServer drives (V353) is handed to the
@@ -108,7 +109,7 @@ KernelPatcher::KextInfo kexts[] {
 // Display refresh; boot-arg ngrefresh=<Hz> (24-240), default 120: at 144 Hz a
 // ~6 ms WindowServer update misses the 6.94 ms budget and settles at 72 fps.
 uint32_t kRefreshHz = 120;
-uint64_t kPeriodNs = 1000000000ULL / 120;
+volatile uint64_t kPeriodNs = 1000000000ULL / 120; // the current mode's period
 constexpr size_t kRefreshRateOffset = 8; // IODisplayModeInformation::refreshRate (16.16)
 constexpr size_t kShmemOffset = 0x90;    // IOFramebuffer's StdFBShmem_t (see handleVBL)
 constexpr size_t kVblTimeOffset = 0x40;  // StdFBShmem_t::vblTime
@@ -256,8 +257,19 @@ bool startVblank(void *, void *, IOService *fb, IONotifier *) {
         getMember<uint8_t>(fb, kHaveHardwareCursorOffset) = 1;
         publishCursorService();
     }
+    // OpenCore injects us early (ICL boots): the framebuffer has no work loop
+    // yet when it is first published. handleVBL is interrupt-safe; run the
+    // timer on our own loop then.
+    static IOWorkLoop *ownLoop;
     auto *wl = fb->getWorkLoop();
-    if (!handleVBL || !wl) return true;
+    if (!wl) {
+        if (!ownLoop) ownLoop = IOWorkLoop::workLoop();
+        wl = ownLoop;
+    }
+    if (!handleVBL || !wl) {
+        SYSLOG("ngreen", "V351: no vblank for %s (handler %d, loop %d)", fb->getName(), handleVBL != nullptr, wl != nullptr);
+        return true;
+    }
     auto *v = new Vblank {fb, nullptr, mach_absolute_time()};
     v->timer = IOTimerEventSource::timerEventSource(fb, [](OSObject *, IOTimerEventSource *t) {
         // owner is the framebuffer; the state rides in the timer's refCon.
@@ -271,6 +283,237 @@ bool startVblank(void *, void *, IOService *fb, IONotifier *) {
     v->timer->setTimeoutUS(1);
     SYSLOG("ngreen", "V351: %u Hz vblank for %s", kRefreshHz, fb->getName());
     return true;
+}
+
+// V406: display modes. The firmware framebuffer driver (IOBootNDRV) offers
+// one mode, the one the firmware set. The display is QEMU's virtio-vga or std VGA, whose
+// Bochs VBE ("DISPI") registers set any resolution that fits its VRAM, and
+// the refresh rate is our vblank timer's: offer a mode list (resolutions x
+// 60/120/144 Hz, plus ngrefresh) and switch on cscSwitchMode. Mode 100 stays
+// the boot resolution at the default rate (WindowServer's saved config).
+// IOBootNDRV fields (IOGraphics IONDRVFramebuffer.cpp; offsets per Tahoe's doStatus).
+constexpr size_t kNdrvVramDesc = 0x10, kNdrvRowBytes = 0x18, kNdrvWidth = 0x1c, kNdrvHeight = 0x20, kNdrvBpp = 0x24;
+constexpr uint32_t kBootMode = 100;
+constexpr int32_t kModeFirst = -2, kModeNoMore = -3, kModeInvalid = -1; // kDisplayModeID*
+constexpr uint32_t kCscSwitchMode = 10, kCscGetCurMode = 10, kCscGetModeTiming = 13, kCscGetNextResolution = 17,
+    kCscGetVideoParameters = 18;
+constexpr uint16_t kDepth32 = 0x80; // kDepthMode1
+
+struct SwitchInfo { uint16_t mode; uint32_t data; uint16_t page; uintptr_t baseAddr, reserved; };
+struct TimingInfo { uint32_t mode; uintptr_t reserved; uint32_t format, data, flags; };
+struct ResolutionInfo { int32_t previous, id; uint32_t width, height, refresh; uint16_t maxDepth; uint32_t flags; uintptr_t reserved; };
+struct VideoParams { uint32_t id; uint16_t depth; uint8_t *block; uint32_t pages, deviceType, depthFlags; };
+static_assert(offsetof(SwitchInfo, baseAddr) == 0x10 && offsetof(TimingInfo, format) == 0x10 &&
+    offsetof(TimingInfo, flags) == 0x18 && offsetof(ResolutionInfo, refresh) == 0x10 &&
+    offsetof(ResolutionInfo, maxDepth) == 0x14 && offsetof(VideoParams, block) == 8, "NDRV record layout");
+
+struct DisplayMode { uint32_t id, width, height, hz; };
+DisplayMode modes[48];
+uint32_t modeCount, currentMode; // index into modes
+volatile uint16_t *dispi;          // DISPI registers (BAR2 + 0x500)
+IOMemoryMap *dispiMap;
+uint64_t vramBytes;                // BAR0 (the boot framebuffer starts at its base)
+
+enum : uint16_t { kDispiId, kDispiXres, kDispiYres, kDispiBpp, kDispiEnable, kDispiBank, kDispiVirtWidth,
+    kDispiVirtHeight, kDispiXOffset, kDispiYOffset, kDispiVram64k };
+
+using DoStatus = IOReturn (*)(void *, uint32_t, void *);
+DoStatus orgDoStatus;
+// IOBootNDRV::doControl is inlined into doDriverIO (Tahoe): hook that one.
+using DoDriverIO = IOReturn (*)(void *, uint32_t, void *, uint32_t, uint32_t);
+DoDriverIO orgDoDriverIO;
+constexpr uint32_t kNdrvControlCommand = 128 + 4; // kIONDRVControlCommand
+constexpr size_t kPbCsCode = 0x1a, kPbCsParam = 0x20; // CntrlParam
+
+IOReturn switchMode(void *that, void *params);
+IOReturn wrapDoDriverIO(void *that, uint32_t id, void *contents, uint32_t command, uint32_t kind) {
+    if (command == kNdrvControlCommand && contents && getMember<uint16_t>(contents, kPbCsCode) == kCscSwitchMode)
+        return switchMode(that, getMember<void *>(contents, kPbCsParam));
+    return orgDoDriverIO(that, id, contents, command, kind);
+}
+
+// Map the DISPI registers (BAR2 + 0x500, both devices); BAR0 is the VRAM.
+void setupDispi() {
+    IOPCIDevice *pci = nullptr;
+    if (auto *it = IOService::getMatchingServices(IOService::serviceMatching("IOPCIDevice"))) {
+        while (auto *d = OSDynamicCast(IOPCIDevice, it->getNextObject()))
+            // virtio-vga (VRAM fixed at 8 MiB) or QEMU's std VGA (vgamem_mb)
+            if (d->configRead32(kIOPCIConfigVendorID) == 0x10501AF4 || d->configRead32(kIOPCIConfigVendorID) == 0x11111234) {
+                pci = d;
+                break;
+            }
+        if (pci) pci->retain();
+        it->release();
+    }
+    if (!pci) {
+        SYSLOG("ngreen", "V406: no virtio-vga or std VGA, refresh modes only");
+        return;
+    }
+    IODeviceMemory *regs = pci->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress2);
+    IODeviceMemory *vram = pci->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0);
+    if (regs && vram && regs->getLength() >= 0x600) dispiMap = regs->map(kIOMapInhibitCache);
+    pci->release(); // the display device stays registered
+    if (!dispiMap) return;
+    auto *r = reinterpret_cast<volatile uint16_t *>(dispiMap->getVirtualAddress() + 0x500);
+    const uint16_t id = r[kDispiId];
+    if ((id & 0xFFF0) != 0xB0C0) {
+        SYSLOG("ngreen", "V406: no DISPI (id %04x)", id);
+        OSSafeReleaseNULL(dispiMap);
+        return;
+    }
+    vramBytes = vram->getLength();
+    dispi = r;
+    SYSLOG("ngreen", "V406: DISPI %04x, VRAM %llu KiB (%u x 64K)", id, vramBytes >> 10, r[kDispiVram64k]);
+}
+
+void buildModes(void *ndrv) {
+    if (modeCount) return;
+    setupDispi();
+    const uint32_t bootW = getMember<uint32_t>(ndrv, kNdrvWidth), bootH = getMember<uint32_t>(ndrv, kNdrvHeight);
+    modes[modeCount++] = {kBootMode, bootW, bootH, kRefreshHz};
+    // Without DISPI (or with a non-32-bit boot mode) only the rate changes.
+    const bool resize = dispi && getMember<uint32_t>(ndrv, kNdrvBpp) == 32;
+    static const uint16_t sizes[][2] {{1280, 720}, {1280, 800}, {1440, 900}, {1600, 900}, {1680, 1050}, {1920, 1080},
+        {1920, 1200}, {2048, 1152}, {2560, 1440}, {2560, 1600}, {3008, 1692}, {3200, 1800}, {3840, 2160}};
+    static const uint32_t rates[] {60, 120, 144};
+    for (size_t r = 0; r < arrsize(sizes); r++) {
+        const uint32_t w = sizes[r][0], h = sizes[r][1];
+        const bool boot = w == bootW && h == bootH;
+        if (!boot && (!resize || static_cast<uint64_t>(w) * 4 * h > vramBytes)) continue;
+        for (size_t k = 0; k < arrsize(rates) && modeCount < arrsize(modes); k++)
+            if (!boot || rates[k] != kRefreshHz)
+                modes[modeCount++] = {static_cast<uint32_t>(0x1000 + r * 16 + k), w, h, rates[k]};
+    }
+    if (!resize) // the boot resolution may be outside the table
+        for (uint32_t k = 0; k < arrsize(rates); k++)
+            if (rates[k] != kRefreshHz && modeCount < arrsize(modes))
+                modes[modeCount++] = {0x1F00 + k, bootW, bootH, rates[k]};
+    SYSLOG("ngreen", "V406: %u display modes (boot %ux%u, resize %d, VRAM %llu KiB)", modeCount, bootW, bootH, resize,
+        vramBytes >> 10);
+}
+
+const DisplayMode *findMode(uint32_t id) {
+    for (uint32_t i = 0; i < modeCount; i++)
+        if (modes[i].id == id) return &modes[i];
+    return nullptr;
+}
+
+uintptr_t vramBase(void *ndrv) {
+    auto *desc = getMember<IOMemoryDescriptor *>(ndrv, kNdrvVramDesc);
+    return desc ? static_cast<uintptr_t>(desc->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone)) | 1 : 0;
+}
+
+IOReturn wrapDoStatus(void *that, uint32_t code, void *params) {
+    buildModes(that);
+    const DisplayMode &cur = modes[currentMode];
+    switch (code) {
+    case kCscGetCurMode: {
+        auto *s = static_cast<SwitchInfo *>(params);
+        s->data = cur.id;
+        s->mode = kDepth32;
+        s->page = 1;
+        s->baseAddr = vramBase(that);
+        return kIOReturnSuccess;
+    }
+    case kCscGetNextResolution: {
+        auto *r = static_cast<ResolutionInfo *>(params);
+        uint32_t next = ~0U;
+        if (r->previous == kModeFirst || r->previous == 0)
+            next = 0;
+        else
+            for (uint32_t i = 0; i < modeCount; i++)
+                if (modes[i].id == static_cast<uint32_t>(r->previous)) next = i + 1;
+        if (next == ~0U) {
+            r->id = kModeInvalid;
+            return kIOReturnBadArgument;
+        }
+        if (next >= modeCount) {
+            r->id = kModeNoMore;
+            return kIOReturnSuccess;
+        }
+        r->id = static_cast<int32_t>(modes[next].id);
+        r->maxDepth = kDepth32;
+        r->width = modes[next].width;
+        r->height = modes[next].height;
+        r->refresh = modes[next].hz << 16;
+        return kIOReturnSuccess;
+    }
+    case kCscGetVideoParameters: {
+        auto *v = static_cast<VideoParams *>(params);
+        const DisplayMode *m = findMode(v->id);
+        if (!m || v->depth != kDepth32) return kIOReturnBadArgument;
+        // IOBootNDRV fills the VPBlock from its fields; answer for this mode.
+        const uint32_t w = getMember<uint32_t>(that, kNdrvWidth), h = getMember<uint32_t>(that, kNdrvHeight),
+                       rb = getMember<uint32_t>(that, kNdrvRowBytes);
+        const bool same = m->width == w && m->height == h;
+        getMember<uint32_t>(that, kNdrvWidth) = m->width;
+        getMember<uint32_t>(that, kNdrvHeight) = m->height;
+        if (!same) getMember<uint32_t>(that, kNdrvRowBytes) = m->width * 4;
+        const uint32_t id = v->id;
+        v->id = kBootMode;
+        const IOReturn ret = orgDoStatus(that, code, params);
+        v->id = id;
+        getMember<uint32_t>(that, kNdrvWidth) = w;
+        getMember<uint32_t>(that, kNdrvHeight) = h;
+        getMember<uint32_t>(that, kNdrvRowBytes) = rb;
+        return ret;
+    }
+    case kCscGetModeTiming: {
+        auto *t = static_cast<TimingInfo *>(params);
+        const DisplayMode *m = findMode(t->mode);
+        if (!m) return kIOReturnBadArgument;
+        t->format = 'decl'; // kDeclROMtables
+        t->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | (m->id == kBootMode ? kDisplayModeDefaultFlag : 0);
+        return kIOReturnSuccess;
+    }
+    default:
+        return orgDoStatus(that, code, params);
+    }
+}
+
+void dispiWrite(uint16_t index, uint16_t value) { dispi[index] = value; }
+
+IOReturn (*orgSetDisplayMode)(void *, int32_t, int32_t);
+IOReturn wrapSetDisplayMode(void *that, int32_t mode, int32_t depth) {
+    const IOReturn ret = orgSetDisplayMode(that, mode, depth);
+    SYSLOG("ngreen", "V406: setDisplayMode(%x, %d) = %x", mode, depth, ret);
+    return ret;
+}
+
+IOReturn switchMode(void *that, void *params) {
+    buildModes(that);
+    auto *s = static_cast<SwitchInfo *>(params);
+    const DisplayMode *m = findMode(s->data);
+    if (!m || s->mode != kDepth32) {
+        SYSLOG("ngreen", "V406: cscSwitchMode %x depth %x refused", s->data, s->mode);
+        return kIOReturnBadArgument;
+    }
+    const uint32_t w = getMember<uint32_t>(that, kNdrvWidth), h = getMember<uint32_t>(that, kNdrvHeight);
+    if (m->width != w || m->height != h) {
+        if (!dispi) return kIOReturnUnsupportedMode;
+        dispiWrite(kDispiEnable, 0);
+        dispiWrite(kDispiBpp, 32);
+        dispiWrite(kDispiXres, static_cast<uint16_t>(m->width));
+        dispiWrite(kDispiYres, static_cast<uint16_t>(m->height));
+        dispiWrite(kDispiBank, 0);
+        dispiWrite(kDispiVirtWidth, static_cast<uint16_t>(m->width));
+        dispiWrite(kDispiVirtHeight, static_cast<uint16_t>(m->height));
+        dispiWrite(kDispiXOffset, 0);
+        dispiWrite(kDispiYOffset, 0);
+        dispiWrite(kDispiEnable, 0x41); // enabled, linear framebuffer
+        if (dispi[kDispiXres] != m->width || dispi[kDispiYres] != m->height) {
+            SYSLOG("ngreen", "V406: DISPI refused %ux%u", m->width, m->height);
+            return kIOReturnUnsupportedMode;
+        }
+        getMember<uint32_t>(that, kNdrvWidth) = m->width;
+        getMember<uint32_t>(that, kNdrvHeight) = m->height;
+        getMember<uint32_t>(that, kNdrvRowBytes) = m->width * 4;
+    }
+    kPeriodNs = 1000000000ULL / m->hz;
+    currentMode = static_cast<uint32_t>(m - modes);
+    s->baseAddr = vramBase(that);
+    SYSLOG("ngreen", "V406: mode %x %ux%u %u Hz", m->id, m->width, m->height, m->hz);
+    return kIOReturnSuccess;
 }
 
 bool ndrvRouted, graphicsSeen;
@@ -319,6 +562,13 @@ bool NDRVRefresh::processKext(KernelPatcher &p, size_t index, mach_vm_address_t 
     };
     hardwareCursor = p.routeMultiple(index, cursor, arrsize(cursor), address, size);
     SYSLOG("ngreen", "V353: NDRV hardware cursor: %d", hardwareCursor);
+    p.clearError();
+    KernelPatcher::RouteRequest ndrv[] {
+        {"__ZN10IOBootNDRV8doStatusEjPv", wrapDoStatus, orgDoStatus},
+        {"__ZN10IOBootNDRV10doDriverIOEjPvjj", wrapDoDriverIO, orgDoDriverIO},
+        {"__ZN17IONDRVFramebuffer14setDisplayModeEii", wrapSetDisplayMode, orgSetDisplayMode},
+    };
+    SYSLOG("ngreen", "V406: NDRV display modes: %d", p.routeMultiple(index, ndrv, arrsize(ndrv), address, size));
     p.clearError();
     ndrvRouted = ok;
     maybeStart();

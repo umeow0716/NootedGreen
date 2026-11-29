@@ -30,6 +30,8 @@ Working on macOS Tahoe 26.7 (`25G229`) and 26.7.2 (`25G332`):
   Metal path; AppleGVA's VEBOX pixel processor is declined)
 - VP9 hardware decode (profiles 0 and 2, up to 4096 wide)
 - Looking Glass output at 1920x1080 144 Hz (separate `lg-macos` project)
+- Display modes on QEMU's virtio-vga: 60/120/144 Hz and resolutions up to
+  1920x1080 (its VRAM is fixed at 8 MiB), switchable in System Settings
 - Safari decodes H.264 and HEVC on the GPU (same VideoToolbox front)
 - MPS, MPSGraph and Core ML on the GPU (ML Program models; NeuralNetwork
   models and Vision once the process uses Metal)
