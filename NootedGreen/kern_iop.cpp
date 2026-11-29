@@ -236,11 +236,15 @@ void bringUp(thread_call_param_t, thread_call_param_t) {
     createAgdc();
 }
 
-void tryBringUp() {
-    static volatile UInt32 started;
+bool iopDisabled() {
     static int disabled = -1;
     if (disabled < 0) disabled = checkKernelArgument("-ngnoiop");
-    if (disabled || !iopAccel || !iopDisplayFb || !agdcVtable || started) return;
+    return disabled;
+}
+
+void tryBringUp() {
+    static volatile UInt32 started;
+    if (iopDisabled() || !iopAccel || !iopDisplayFb || !agdcVtable || started) return;
     if (!OSCompareAndSwap(0, 1, &started)) return;
     auto *call = thread_call_allocate(bringUp, nullptr);
     if (call) thread_call_enter(call); // runs once; not freed
@@ -265,6 +269,12 @@ void ngIopFramebuffer(IOService *fb) {
         iopVfFb = fb;
     else
         iopDisplayFb = fb;
+    // CoreDisplay turns IOPresentment on only if every framebuffer's class
+    // names a GPU vendor (GetGPUVendorForFramebufferService: IOObjectCopyClass,
+    // which reports IOClassNameOverride, matched against
+    // "AppleIntelFramebuffer", ...); otherwise WindowServer composites the
+    // displays in software. User space only: kernel matching keeps the class.
+    if (!iopDisabled()) fb->setProperty("IOClassNameOverride", "NGAppleIntelFramebuffer");
     tryBringUp();
 }
 
