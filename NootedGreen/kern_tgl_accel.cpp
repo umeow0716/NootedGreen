@@ -192,7 +192,23 @@ static void vfBlockFenceHostTime(void *that, uint64_t *start, uint64_t *end) {
 	uint64_t hz = *reinterpret_cast<uint32_t *>(accel + 0x11bc);
 	if (!hz) hz = 19200000;
 	gVfGpuTimeHz = hz;
-	uint64_t s = vfTicksNs(vfHiLoHi(raw + 1), hz), e = vfTicksNs(vfHiLoHi(raw + 4), hz);
+	// TIMESTAMP is 36 bits on the VF (wraps every ~60 min at 19.2 MHz): extend
+	// it, or after a wrap the offset (which only creeps up 200 us per window)
+	// put GPUStartTime/EndTime one hour per wrap in the past.
+	static uint64_t wrapBase, lastTicks;
+	auto extend = [](uint64_t t) {
+		constexpr uint64_t kWrap = 1ULL << 36;
+		if (t >= kWrap) return t;
+		t += wrapBase;
+		if (t + kWrap / 2 < lastTicks) {
+			wrapBase += kWrap;
+			t += kWrap;
+		}
+		if (t > lastTicks) lastTicks = t;
+		return t;
+	};
+	const uint64_t st = extend(vfHiLoHi(raw + 1)), et = extend(vfHiLoHi(raw + 4));
+	uint64_t s = vfTicksNs(st, hz), e = vfTicksNs(et, hz);
 	if (e < s) return;
 	uint64_t now = mach_absolute_time();
 	int64_t obs = static_cast<int64_t>(now - e);

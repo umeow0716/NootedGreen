@@ -452,6 +452,53 @@ namespace {
 		uint32_t crumbSerial = 0, crumbs = 0; // V407
 		uint32_t vfeAt = ~0U; // the last MEDIA_VFE_STATE
 		bool unfused = false;
+		// PPGTT translations reused within this batch's gate run (the mappings
+		// of a submission in flight do not change) instead of a four-level walk
+		// per access; apply() writes through them in one pass.
+		struct CachedPage {
+			uint64_t vpage;
+			volatile uint32_t *page;
+		};
+		mutable CachedPage pageCache[16] {};
+		mutable uint32_t pageCacheUsed = 0, pageCacheNext = 0;
+		volatile uint32_t *cachedPage(uint64_t va) const {
+			const uint64_t vpage = va & ~0xFFFULL;
+			for (uint32_t i = 0; i < pageCacheUsed; i++)
+				if (pageCache[i].vpage == vpage)
+					return pageCache[i].page;
+			const uint64_t leaf = ::vfPpgttLeaf(root, vpage);
+			auto *page = leaf ? reinterpret_cast<volatile uint32_t *>(vfPhysPage(leaf & 0x7FFFFFF000ULL)) : nullptr;
+			if (!page)
+				return nullptr;
+			auto &slot = pageCache[pageCacheUsed < 16 ? pageCacheUsed++ : pageCacheNext++ % 16];
+			slot = {vpage, page};
+			return page;
+		}
+		// Shadow the free functions for this batch's own address space.
+		bool vfPpgttRead(uint64_t r, uint64_t va, uint32_t *out, uint32_t count) const {
+			for (uint32_t i = 0; i < count;) {
+				auto *page = r == root ? cachedPage(va + i * 4) : nullptr;
+				if (!page)
+					return ::vfPpgttRead(r, va + i * 4, out + i, count - i);
+				for (uint32_t k = ((va + i * 4) & 0xFFF) / 4; k < 1024 && i < count; k++)
+					out[i++] = page[k];
+			}
+			return true;
+		}
+		bool vfPpgttWrite(uint64_t r, uint64_t va, const uint32_t *in, uint32_t count) const {
+			for (uint32_t i = 0; i < count;) {
+				auto *page = r == root ? cachedPage(va + i * 4) : nullptr;
+				if (!page)
+					return ::vfPpgttWrite(r, va + i * 4, in + i, count - i);
+				for (uint32_t k = ((va + i * 4) & 0xFFF) / 4; k < 1024 && i < count; k++) {
+					page[k] = in[i++];
+					if ((k & 15) == 15 || i == count)
+						__asm__ volatile("clflush (%0)" :: "r"(&page[k]) : "memory");
+				}
+			}
+			__asm__ volatile("mfence" ::: "memory");
+			return true;
+		}
 		// Translator marker of kernels that call functions (kNgCallMarker).
 		static constexpr uint32_t kCallMarker[2] = {0x80030061, 0x7f050220};
 		uint32_t teShift[4][2];
@@ -1211,12 +1258,35 @@ namespace {
 				if (!vfPpgttWrite(root, todoVa[t], image, (e->g11Len + 3) / 4))
 					return false;
 			}
+			// Edits are single dwords or short runs in batch order: write them
+			// all, flush each touched cache line once, one fence at the end
+			// (a clflush + mfence per edit cost ~25 us per WindowServer batch).
 			static const uint32_t zeros[16] {};
+			volatile uint32_t *lastLine = nullptr;
 			for (uint32_t i = 0; i < editCount; i++) {
 				const auto &e = edits[i];
-				if (!vfPpgttWrite(root, bb + e.at * 4ULL, e.noop ? zeros : e.value, e.count))
-					return false;
+				const uint32_t *v = e.noop ? zeros : e.value;
+				for (uint32_t j = 0; j < e.count; j++) {
+					const uint64_t va = bb + (e.at + j) * 4ULL;
+					auto *page = cachedPage(va);
+					if (!page) {
+						if (!::vfPpgttWrite(root, va, v + j, 1))
+							return false;
+						continue;
+					}
+					auto *dw = page + ((va & 0xFFF) >> 2);
+					*dw = v[j];
+					auto *line = reinterpret_cast<volatile uint32_t *>(reinterpret_cast<uintptr_t>(dw) & ~static_cast<uintptr_t>(63));
+					if (line != lastLine) {
+						if (lastLine)
+							__asm__ volatile("clflush (%0)" :: "r"(lastLine) : "memory");
+						lastLine = line;
+					}
+				}
 			}
+			if (lastLine)
+				__asm__ volatile("clflush (%0)" :: "r"(lastLine) : "memory");
+			__asm__ volatile("mfence" ::: "memory");
 			for (uint32_t i = 0; i < blockCount; i++)
 				if (!vfPpgttWrite(root, bb + blocks[i].at * 4ULL, blocks[i].value, blocks[i].count))
 					return false;
@@ -1272,8 +1342,13 @@ static bool iclPatchBatch(uint32_t id, uint64_t root, uint64_t bb, const uint32_
 		p.displayRt = ctx->iclDisplayRt;
 		p.tiledRt = ctx->iclTiledRt;
 	}
-	if (!p.scan() || !p.apply())
+	vfSlowMark("gate read");
+	if (!p.scan())
 		return false;
+	vfSlowMark("gate scan");
+	if (!p.apply())
+		return false;
+	vfSlowMark("gate apply");
 	if (ctx) {
 		ctx->iclBases[0] = p.generalBase;
 		ctx->iclBases[1] = p.surfaceBase;
