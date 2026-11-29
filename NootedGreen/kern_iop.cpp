@@ -251,12 +251,17 @@ void tryBringUp() {
 }
 } // namespace
 
+namespace {
+extern struct sysctl_oid sysctl__debug_ngiopstat;
+}
+
 void ngIopAcceleratorReady(void *accel) {
     iopAccel = accel;
     static bool registered;
     if (!registered) {
         registered = true;
         sysctl_register_oid(&sysctl__debug_ngiop);
+        sysctl_register_oid(&sysctl__debug_ngiopstat);
     }
     tryBringUp();
 }
@@ -282,19 +287,39 @@ void ngIopFramebuffer(IOService *fb) {
 // (AppleIntelFramebuffer's "flip", "itcm", "stdp", ...; waitForFunction set).
 // IONDRVFramebuffer has none of them, and IOService then waits for a
 // platform function provider forever: answer them here for our pipes' framebuffers.
+namespace {
+const char *const iopFnNames[] {"ra", "ura", "rvh", "gsri", "r32", "w32", "vald", "flip", "itcm", "pftn", "gama", "pq",
+        "psrx", "csc", "pgam", "fRC6HandlingFuncs", "gdwv", "TranscodeActive", "stdp", "thang"};
+uint32_t iopFnSeen[arrsize(iopFnNames)];
+uint8_t iopLastFlip[0xb8];
+
+// debug.ngiopstat: platform function call counts, then the last flip's
+// FlipTransactionParams as hex.
+int iopStatSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
+    char buf[1024];
+    size_t n = 0;
+    for (size_t i = 0; i < arrsize(iopFnNames); i++)
+        if (iopFnSeen[i]) n += snprintf(buf + n, sizeof(buf) - n, "%s=%u ", iopFnNames[i], iopFnSeen[i]);
+    for (size_t i = 0; i < sizeof(iopLastFlip) && n + 3 < sizeof(buf); i += 4)
+        n += snprintf(buf + n, sizeof(buf) - n, "%s%08x", i % 32 ? " " : "\n", *reinterpret_cast<uint32_t *>(iopLastFlip + i));
+    return SYSCTL_OUT(req, buf, n + 1);
+}
+SYSCTL_PROC(_debug, OID_AUTO, ngiopstat, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, iopStatSysctl, "A", "");
+} // namespace
+
 bool ngIopPlatformFunction(IOService *fb, const OSSymbol *fn, void *p1, void *p2, void *p3, void *p4, IOReturn *ret) {
     if (!fn || (fb != iopDisplayFb && fb != iopVfFb)) return false;
-    static const char *const names[] {"ra", "ura", "rvh", "gsri", "r32", "w32", "vald", "flip", "itcm", "pftn", "gama", "pq",
-        "psrx", "csc", "pgam", "fRC6HandlingFuncs", "gdwv", "TranscodeActive", "stdp", "thang"};
+    auto &names = iopFnNames;
+    auto &seen = iopFnSeen;
     size_t i = 0;
     while (i < arrsize(names) && !fn->isEqualTo(names[i])) i++;
     if (i == arrsize(names)) return false;
-    static uint32_t seen[arrsize(names)];
     if (seen[i]++ < 4)
         SYSLOG("ngreen", "IOP: %s %s(%p, %p, %p, %p) #%u", fb->getName(), names[i], p1, p2, p3, p4, seen[i]);
     // As AppleIntelFramebuffer answers them, for a display with nothing to
     // program: transactions validate, flip and complete (IGAccelDisplayPipe::
     // isTransactionComplete wants -1 in the first argument), registers read 0.
+    if (fn->isEqualTo("flip") && p3) memcpy(iopLastFlip, p3, sizeof(iopLastFlip));
     *ret = kIOReturnUnsupported;
     if (fn->isEqualTo("stdp") || fn->isEqualTo("vald") || fn->isEqualTo("flip") || fn->isEqualTo("pftn") ||
         fn->isEqualTo("gama") || fn->isEqualTo("pq") || fn->isEqualTo("csc") || fn->isEqualTo("pgam") ||
