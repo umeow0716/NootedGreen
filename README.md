@@ -41,6 +41,9 @@ Working on macOS Tahoe 26.7 (`25G229`) and 26.7.2 (`25G332`):
 
 Known issues:
 
+- H.264 hardware encode occasionally makes the host log a blocked DMA write
+  (`DMAR ... [00:02.0] fault addr 0x0`). The IOMMU stops it; nothing is
+  written. Being tracked down in the guest driver.
 - Only macOS Tahoe is supported. On a minor update the kext checks the
   IOAcceleratorFamily2 layout it depends on and boots without acceleration if it
   changed. Tested on `25G229` and `25G332`.
@@ -59,9 +62,7 @@ Known issues:
   `AppleIntelTGLGraphicsVAME.bundle`, `AppleIntelGraphicsShared.bundle`
 - HEVC encode: no `AAPL,slot-name` device property on the iGPU (VideoToolbox
   then treats it as a slotted GPU and the encoder refuses it).
-- Host: i915-sriov-dkms with VFs enabled. Without
-  strongtz/i915-sriov-dkms#512 the PF logs DMAR faults at address 0 while the
-  guest GPU is busy.
+- Host: i915-sriov-dkms with VFs enabled.
 
 User-space pieces built from this repo:
 
