@@ -12,7 +12,7 @@ GPUs may work but have not been tried.
 
 ## Status
 
-Working on macOS Tahoe 26.7 (`25G229`) and 26.7.2 (`25G332`):
+Working on macOS Tahoe 26.7 (`25G229`), 26.7.2 (`25G332`) and 26.7.3 (`25G342`):
 
 - Metal 3 with the ICL stack (`-ngicl`): WindowServer compositing, Metal apps,
   mesh shaders, ray tracing, indirect dispatch, argument buffers tier 2.
@@ -43,11 +43,12 @@ Known issues:
 
 - Only macOS Tahoe is supported. On a minor update the kext checks the
   IOAcceleratorFamily2 layout it depends on and boots without acceleration if it
-  changed. Tested on `25G229` and `25G332`.
+  changed. Tested on `25G229`, `25G332` and `25G342` (updated in place from
+  `25G332` with no changes).
 
 ## Requirements
 
-- macOS Tahoe (tested `25G229`, `25G332`)
+- macOS Tahoe (tested `25G229`, `25G332`, `25G342`)
 - [Lilu](https://github.com/acidanthera/Lilu) 1.7.2 or newer
 - ICL stack: nothing beyond macOS itself for Metal and OpenGL (the ICL kext and
   bundles ship with Tahoe). Video needs the Tiger Lake VA driver binary below,
