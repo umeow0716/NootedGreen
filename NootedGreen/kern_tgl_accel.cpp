@@ -1862,6 +1862,11 @@ bool TglAccel::processKext(KernelPatcher &patcher, size_t index, mach_vm_address
 			// mappings plus their required GuC TLB invalidation lifecycle.
 			{"__ZN15IGMemoryManager12initSegmentsEv",
 			 IGMemoryManagerInitSegments},
+			// V407: skip the GGTT alias of global (kernel task) surfaces.
+			{"__ZN15IGAccelResource6pageonEP12IOAccelEventby",
+			 IGAccelResourcePageon, this->oIGAccelResourcePageon},
+			{"__ZN15IGAccelResource7pageoffEP12IOAccelEventbPby",
+			 IGAccelResourcePageoff, this->oIGAccelResourcePageoff},
 			{"__ZN25IGHardwareGlobalPageTable15initWithOptionsEP16IntelAcceleratorRK14IGAddressRangePvyj",
 			 IGHardwareGlobalPageTableInitWithOptions,
 			 this->oIGHardwareGlobalPageTableInitWithOptions},
@@ -1873,6 +1878,9 @@ bool TglAccel::processKext(KernelPatcher &patcher, size_t index, mach_vm_address
 			 IGHardwareGlobalPageTableUnmapRange},
 			{"__ZN25IGHardwareGlobalPageTable13mapRangeDummyERK14IGAddressRangey",
 			 IGHardwareGlobalPageTableMapRangeDummy},
+			// V411: GGTT PTE reads come from the shadow, never from BAR0.
+			{"__ZNK25IGHardwareGlobalPageTable4readEyRyS0_",
+			 IGHardwareGlobalPageTableRead, this->oIGHardwareGlobalPageTableRead},
 			// The 32-bit unmapper does not prune table pages, so retire engine
 			// translations after its PTE stores. The 64-bit unmapper tail-calls
 			// shrinkRange, which can return table pages to the pool; intercept that

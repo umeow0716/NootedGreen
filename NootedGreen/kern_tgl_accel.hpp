@@ -205,6 +205,10 @@ private:
 		void *mmioBase, uint64_t dummyPage, uint32_t options);
 	mach_vm_address_t oIGHardwareGlobalPageTableInitWithOptions {};
 	static bool IGMemoryManagerInitSegments(void *that);
+	static uint64_t IGAccelResourcePageon(void *that, void *event, bool wait, uint64_t options);
+	mach_vm_address_t oIGAccelResourcePageon {};
+	static uint64_t IGAccelResourcePageoff(void *that, void *event, bool wait, bool *done, uint64_t options);
+	mach_vm_address_t oIGAccelResourcePageoff {};
 	static bool IGHardwareGlobalPageTableMapRange(
 		void *that, const NGIGAddressRange &range, uint64_t physical,
 		uint64_t flags);
@@ -214,6 +218,9 @@ private:
 		void *that, const NGIGAddressRange &range);
 	static bool IGHardwareGlobalPageTableMapRangeDummy(
 		void *that, const NGIGAddressRange &range, uint64_t flags);
+	static bool IGHardwareGlobalPageTableRead(
+		const void *that, uint64_t gpu, uint64_t &physical, uint64_t &flags);
+	mach_vm_address_t oIGHardwareGlobalPageTableRead {};
 	static void vfPpgtt32UnmapRange(
 		void *that, const NGIGAddressRange &range);
 	mach_vm_address_t oVfPpgtt32UnmapRange {};

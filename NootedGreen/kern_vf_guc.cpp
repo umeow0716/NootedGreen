@@ -135,7 +135,7 @@ bool gVfMmioPoisoned = false; // protected by gVfGucLock
 // store of an operation; all remaining stores keep the established V219 path.
 // Saturate after the bounded diagnostic window.  Nonzero is consequently a
 // monotonic, non-wrapping proof that a routed direct GGTT store has occurred.
-volatile UInt32 gVfGgttDiagnosticWrites = 0;
+volatile UInt32 gVfGgttMutationSeen = 0;
 // V316 diagnostic-only task-construction tickets.  One ticket brackets one
 // complete native substage; saturation keeps repeated task creation from
 // turning a start-boundary probe into an unbounded kernel log source.

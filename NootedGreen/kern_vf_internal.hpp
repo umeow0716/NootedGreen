@@ -191,7 +191,7 @@ extern uint32_t gVfTerminatedOffset;
 void vfRecordPpgttRange(uint32_t kind, const void *table, uint64_t start, uint64_t length);
 void vfDumpPpgttRanges(const char *reason, uint64_t windowMs = 0);
 
-extern volatile UInt32 gVfGgttDiagnosticWrites;
+extern volatile UInt32 gVfGgttMutationSeen;
 
 extern volatile UInt32 gVfTaskConstructionDiagnosticStages;
 

@@ -305,6 +305,87 @@ bool TglAccel::IGMemoryManagerInitSegments(void *that)
 	return true;
 }
 
+// V410: any VF access to the GGTT PTE window in BAR0 (GSM), a read even more
+// than a write, made while the PF is using the GPU can make a concurrent PF
+// access go out as a DMA write to IOVA 0 under the PF requester ID (host
+// DMAR "[00:02.0] fault addr 0x0 [fault reason 0x05]"). Plain register reads
+// do not. The GGTT-update relay that avoids this (Wa_22018453856) exists only
+// on MTL/ARL. So the guest never reads the window and stores only real
+// changes, from two CPU-side views of every VF PTE, kept as page frame
+// numbers (every guest PTE is encodeSystemMemory(): address | present);
+// 0 = never stored, i.e. the PF provisioning value 0x1 (present, address 0).
+//  view: what Apple's driver believes the GGTT holds, including the maps V407
+//        keeps out of the hardware. Native reads return it, so the all-task
+//        synchronizer copies the same entries into every PPGTT as without
+//        V407 (copying the hardware value would replace live PPGTT mappings
+//        of skipped surfaces with the dummy page on a display mode change).
+//  hw:   what the GSM holds; decides whether a store is needed at all.
+static uint32_t *gVfGgttView, *gVfGgttHw;
+static uint64_t gVfGgttPages;
+static constexpr uint64_t kVfPteUntouched = 0x1;
+
+static inline bool vfGgttIndex(uint64_t gpu, uint64_t &index)
+{
+	if (!gVfGgttView || gpu < gVfGGTTBase)
+		return false;
+	index = (gpu - gVfGGTTBase) >> 12;
+	return index < gVfGgttPages;
+}
+
+static inline uint32_t vfGgttPfn(uint64_t pte) { return static_cast<uint32_t>(pte >> 12); }
+
+// Any map or unmap, stored or not, changes what native reads return
+// (emptyKernelPpgttBootstrap is valid only before the first one).
+static inline void vfGgttNoteMutation()
+{
+	if (!gVfGgttMutationSeen)
+		OSCompareAndSwap(0, 1, &gVfGgttMutationSeen);
+}
+
+static inline void vfGgttHwStore(volatile uint64_t *pteBase, uint64_t gpu, uint64_t pte)
+{
+	pteBase[gpu >> 12] = pte;
+}
+
+// Map one page: the view always follows; the hardware only when `hardware`
+// (not a V407-skipped map) and the GSM does not already hold it.
+// Returns whether a GSM store happened.
+static bool vfGgttMapPage(volatile uint64_t *pteBase, uint64_t gpu, uint64_t pte, bool hardware)
+{
+	vfGgttNoteMutation();
+	uint64_t index = 0;
+	if (!vfGgttIndex(gpu, index)) {
+		vfGgttHwStore(pteBase, gpu, pte);
+		return true;
+	}
+	const uint32_t pfn = vfGgttPfn(pte);
+	gVfGgttView[index] = pfn;
+	if (!hardware || gVfGgttHw[index] == pfn)
+		return false;
+	vfGgttHwStore(pteBase, gpu, pte);
+	gVfGgttHw[index] = pfn;
+	return true;
+}
+
+// Unmap one page to the dummy PTE. A GSM entry that already holds the dummy
+// page or was never stored (skipped or never mapped) is left alone.
+static bool vfGgttUnmapPage(volatile uint64_t *pteBase, uint64_t gpu, uint64_t dummyPte)
+{
+	vfGgttNoteMutation();
+	uint64_t index = 0;
+	if (!vfGgttIndex(gpu, index)) {
+		vfGgttHwStore(pteBase, gpu, dummyPte);
+		return true;
+	}
+	const uint32_t pfn = vfGgttPfn(dummyPte);
+	gVfGgttView[index] = pfn;
+	if (gVfGgttHw[index] == 0 || gVfGgttHw[index] == pfn)
+		return false;
+	vfGgttHwStore(pteBase, gpu, dummyPte);
+	gVfGgttHw[index] = pfn;
+	return true;
+}
+
 bool TglAccel::IGHardwareGlobalPageTableInitWithOptions(void *that,
                                                      void *accelerator,
                                                      const NGIGAddressRange &range,
@@ -347,8 +428,20 @@ bool TglAccel::IGHardwareGlobalPageTableInitWithOptions(void *that,
 	                                                                                      fullBar0,
 	                                                                                      dummyPage,
 	                                                                                      options);
-	if (result)
+	if (result) {
 		gVfGlobalPageTable = that;
+		// Both views start at "never stored" without touching the window: the
+		// PF provisions every VF PTE before the guest runs and only the guest
+		// changes them later.
+		if (!gVfGgttView && vfDirectPteBase(that)) {
+			const uint64_t pages = gVfGGTTSize >> 12;
+			gVfGgttHw = static_cast<uint32_t *>(IOMallocZero(pages * sizeof(uint32_t)));
+			gVfGgttView = gVfGgttHw ? static_cast<uint32_t *>(IOMallocZero(pages * sizeof(uint32_t))) : nullptr;
+			if (gVfGgttView)
+				gVfGgttPages = pages;
+			SYSLOG("ngreen", "V410: GGTT PTE views %llu pages", gVfGgttPages);
+		}
+	}
 	SYSLOG("ngreen", "V219: direct global GGTT init ret=%d AppleMMIO=%p fullBAR0=%p len=0x%llx range=[0x%llx,+0x%llx]",
 	       result, mmioBase, fullBar0,
 	       static_cast<unsigned long long>(cb->getRMMIOLength()),
@@ -370,54 +463,73 @@ volatile uint64_t *vfDirectPteBase(void *that)
 	return pteBase;
 }
 
-enum class VfGgttDiagnosticOperation : uint32_t {
-	Map = 1,
-	RotatedMap = 2,
-	RotatedRollback = 3,
-	Unmap = 4,
-	DummyMap = 5,
-};
+// V407: VF GGTT stores are rarer triggers than reads but still trigger at
+// volume (~1 fault per 400k stores with the PF busy). The hot path: a resource
+// without an IOAccelShared (a global IOSurface) belongs to the kernel GPU task
+// (IOAccelResource2::getGPUTask -> accel+0x150), whose managed page-table list
+// holds the GGTT besides its PPGTT, so every pageon of such a surface
+// (VideoToolbox pixel transfers: ~1500 pages per frame) is also mapped page by
+// page into the GGTT. That alias exists for display scanout and the CPU
+// aperture. A VF has no display engine, the aperture uses its own mapping
+// (addToAperture), and every hardware context, including the kernel task's,
+// starts batches from its PPGTT (no context sets the GGTT batch bit,
+// IGHardwareRingBuffer::getBatchBufferAddressSpaceIndicator), so skip only the
+// GGTT half of these commits; the kernel task's own buffers (context images,
+// rings, IGSharedMappedBuffer) still get their GGTT mappings, which GuC needs.
+static thread_t gVfGgttSkipThreads[16];
 
-static UInt32 vfStoreFirstPteWithDiagnostic(volatile uint64_t *pteBase,
-	                                         uint64_t gpu, uint64_t physical,
-	                                         uint64_t intended,
-	                                         VfGgttDiagnosticOperation operation,
-	                                         uint64_t operationLength)
+static bool vfGgttSkipThisThread()
 {
-	UInt32 sample = gVfGgttDiagnosticWrites;
-	while (sample < 33) {
-		const UInt32 next = sample + 1;
-		if (OSCompareAndSwap(sample, next, &gVfGgttDiagnosticWrites)) {
-			sample = next;
-			break;
-		}
-		sample = gVfGgttDiagnosticWrites;
-	}
-	if (sample == 0 || sample > 32) {
-		pteBase[gpu >> 12] = intended;
-		return 0;
-	}
+	const thread_t self = current_thread();
+	for (auto t : gVfGgttSkipThreads)
+		if (t == self)
+			return true;
+	return false;
+}
 
-	// Read the VF-visible raw entry before and after the exact pre-existing
-	// encoded store.  Do not merge `before` into `intended`: ownership bits are
-	// still a hypothesis and V312 must distinguish hardware preservation from a
-	// guest write that clears them.  A completed readback also places the record
-	// in the log before any later autonomous transaction can trip containment.
-	OSSynchronizeIO();
-	const uint64_t before = pteBase[gpu >> 12];
-	pteBase[gpu >> 12] = intended;
-	__asm__ volatile("sfence" ::: "memory");
-	OSSynchronizeIO();
-	const uint64_t after = pteBase[gpu >> 12];
-	SYSLOG("ngreen", "V312: GGTT sample=%d op=%u gpu=0x%llx length=0x%llx physical=0x%llx before=0x%016llx intended=0x%016llx after=0x%016llx",
-	       static_cast<int>(sample), static_cast<unsigned int>(operation),
-	       static_cast<unsigned long long>(gpu),
-	       static_cast<unsigned long long>(operationLength),
-	       static_cast<unsigned long long>(physical),
-	       static_cast<unsigned long long>(before),
-	       static_cast<unsigned long long>(intended),
-	       static_cast<unsigned long long>(after));
-	return sample;
+// IOAccelResource2 +0x68: owning IOAccelShared (null for global resources).
+static bool vfIsGlobalResource(void *resource)
+{
+	// Without the views a skipped map would be invisible to native reads.
+	return gVfIdentity == VfIdentity::Virtual && gVfGgttView && !getMember<void *>(resource, 0x68);
+}
+
+static size_t vfGgttSkipEnter()
+{
+	const thread_t self = current_thread();
+	for (size_t i = 0; i < arrsize(gVfGgttSkipThreads); i++)
+		if (OSCompareAndSwapPtr(nullptr, self, &gVfGgttSkipThreads[i]))
+			return i;
+	return arrsize(gVfGgttSkipThreads);
+}
+
+static void vfGgttSkipLeave(size_t slot)
+{
+	if (slot < arrsize(gVfGgttSkipThreads))
+		gVfGgttSkipThreads[slot] = nullptr;
+}
+
+uint64_t TglAccel::IGAccelResourcePageon(void *that, void *event, bool wait, uint64_t options)
+{
+	auto original = FunctionCast(IGAccelResourcePageon, callback->oIGAccelResourcePageon);
+	if (!vfIsGlobalResource(that))
+		return original(that, event, wait, options);
+	const size_t slot = vfGgttSkipEnter();
+	const uint64_t result = original(that, event, wait, options);
+	vfGgttSkipLeave(slot);
+	return result;
+}
+
+// pageoff prepares the resource in its GPU task as well.
+uint64_t TglAccel::IGAccelResourcePageoff(void *that, void *event, bool wait, bool *done, uint64_t options)
+{
+	auto original = FunctionCast(IGAccelResourcePageoff, callback->oIGAccelResourcePageoff);
+	if (!vfIsGlobalResource(that))
+		return original(that, event, wait, done, options);
+	const size_t slot = vfGgttSkipEnter();
+	const uint64_t result = original(that, event, wait, done, options);
+	vfGgttSkipLeave(slot);
+	return result;
 }
 
 // V369: processes still create resources while the system shuts down (a
@@ -523,23 +635,14 @@ bool TglAccel::IGHardwareGlobalPageTableMapRange(void *that,
 		return false;
 	}
 	const uint64_t end = range.start + range.length;
-	UInt32 diagnosticSample = 0;
+	const bool hardware = !vfGgttSkipThisThread();
+	uint32_t stores = 0;
 	for (uint64_t gpu = range.start; gpu < end; gpu += 0x1000ULL) {
-		const uint64_t intended = NGVfGgttPte::encodeSystemMemory(physical);
-		if (gpu == range.start)
-			diagnosticSample = vfStoreFirstPteWithDiagnostic(
-				pteBase, gpu, physical, intended,
-				VfGgttDiagnosticOperation::Map, range.length);
-		else
-			pteBase[gpu >> 12] = intended;
+		stores += vfGgttMapPage(pteBase, gpu, NGVfGgttPte::encodeSystemMemory(physical), hardware);
 		physical += 0x1000ULL;
 	}
-	vfRequireCompletedGgttMap();
-	if (diagnosticSample != 0)
-		SYSLOG("ngreen", "V316: GGTT complete sample=%d gpu=0x%llx length=0x%llx",
-		       static_cast<int>(diagnosticSample),
-		       static_cast<unsigned long long>(range.start),
-		       static_cast<unsigned long long>(range.length));
+	if (stores)
+		vfRequireCompletedGgttMap();
 	return true;
 }
 
@@ -643,6 +746,8 @@ bool TglAccel::IGHardwareGlobalPageTableMapRangeRotated(void *that,
 		return false;
 	}
 
+	const bool hardware = !vfGgttSkipThisThread();
+	uint32_t stores = 0;
 	uint64_t mappedPages = 0;
 	offset = 0;
 	while (offset < segments->length && validSegments) {
@@ -666,13 +771,7 @@ bool TglAccel::IGHardwareGlobalPageTableMapRangeRotated(void *that,
 				break;
 			}
 			const uint64_t intended = NGVfGgttPte::encodeSystemMemory(physical);
-			if (mappedPages == 0)
-				vfStoreFirstPteWithDiagnostic(
-					pteBase, destination, physical, intended,
-					VfGgttDiagnosticOperation::RotatedMap,
-					spec.rangeLength);
-			else
-				pteBase[destination >> 12] = intended;
+			stores += vfGgttMapPage(pteBase, destination, intended, hardware);
 			physical += 0x1000ULL;
 			mappedPages++;
 		}
@@ -685,13 +784,7 @@ bool TglAccel::IGHardwareGlobalPageTableMapRangeRotated(void *that,
 		for (uint64_t source = 0; source < mappedPages; source++) {
 			uint64_t destination = 0;
 			if (NGGgttRotation::destination(spec, source, destination)) {
-				if (source == 0)
-					vfStoreFirstPteWithDiagnostic(
-						pteBase, destination, dummyPage, dummyPte,
-						VfGgttDiagnosticOperation::RotatedRollback,
-						mappedPages * 0x1000ULL);
-				else
-					pteBase[destination >> 12] = dummyPte;
+				vfGgttUnmapPage(pteBase, destination, dummyPte);
 			}
 		}
 		vfRequireCompletedGgttUpdate();
@@ -702,7 +795,8 @@ bool TglAccel::IGHardwareGlobalPageTableMapRangeRotated(void *that,
 
 	rotated->sourcePage = static_cast<uint32_t>(totalPages);
 	rotated->cursor = spec.rangeStart + spec.rangeLength;
-	vfRequireCompletedGgttMap();
+	if (stores)
+		vfRequireCompletedGgttMap();
 	segments->memory->release();
 
 	return true;
@@ -734,14 +828,13 @@ void TglAccel::IGHardwareGlobalPageTableUnmapRange(void *that,
 		"ngreen", "VF GGTT unmap has no valid direct PTE or dummy page");
 	const uint64_t dummyPte = NGVfGgttPte::encodeSystemMemory(dummyPage);
 	const uint64_t end = range.start + range.length;
-	for (uint64_t gpu = range.start; gpu < end; gpu += 0x1000ULL) {
-		if (gpu == range.start)
-			vfStoreFirstPteWithDiagnostic(
-				pteBase, gpu, dummyPage, dummyPte,
-				VfGgttDiagnosticOperation::Unmap, range.length);
-		else
-			pteBase[gpu >> 12] = dummyPte;
-	}
+	// Ranges whose map was skipped (V407) or never stored need no store and
+	// therefore no invalidation either.
+	uint32_t stores = 0;
+	for (uint64_t gpu = range.start; gpu < end; gpu += 0x1000ULL)
+		stores += vfGgttUnmapPage(pteBase, gpu, dummyPte);
+	if (!stores)
+		return;
 
 	// Apple releaseRange calls this virtual method, sets only a deferred flush
 	// bit and can then return to a caller that releases the DMA mapping. A
@@ -782,16 +875,30 @@ bool TglAccel::IGHardwareGlobalPageTableMapRangeDummy(void *that,
 	}
 	const uint64_t dummyPte = NGVfGgttPte::encodeSystemMemory(dummyPage);
 	const uint64_t end = range.start + range.length;
-	for (uint64_t gpu = range.start; gpu < end; gpu += 0x1000ULL) {
-		if (gpu == range.start)
-			vfStoreFirstPteWithDiagnostic(
-				pteBase, gpu, dummyPage, dummyPte,
-				VfGgttDiagnosticOperation::DummyMap, range.length);
-		else
-			pteBase[gpu >> 12] = dummyPte;
-	}
-	vfRequireCompletedGgttUpdate();
+	uint32_t stores = 0;
+	for (uint64_t gpu = range.start; gpu < end; gpu += 0x1000ULL)
+		stores += vfGgttUnmapPage(pteBase, gpu, dummyPte);
+	if (stores)
+		vfRequireCompletedGgttUpdate();
 	return true;
+}
+
+bool TglAccel::IGHardwareGlobalPageTableRead(const void *that, uint64_t gpu,
+                                              uint64_t &physical, uint64_t &flags)
+{
+	// Native: two 32-bit GSM loads per call, and all-task synchronization
+	// walks whole ranges with it (~10M calls per boot, ~2M per display mode
+	// change). Same result from the view: physical = pte & 0x7ffffff000,
+	// flags = pte & 0xfff, present = pte & 1.
+	uint64_t index = 0;
+	if (!that || that != gVfGlobalPageTable || !vfGgttIndex(gpu, index))
+		return FunctionCast(IGHardwareGlobalPageTableRead,
+		                    callback->oIGHardwareGlobalPageTableRead)(that, gpu, physical, flags);
+	const uint64_t pte = gVfGgttView[index] ?
+		NGVfGgttPte::encodeSystemMemory(static_cast<uint64_t>(gVfGgttView[index]) << 12) : kVfPteUntouched;
+	physical = pte & 0x7FFFFFF000ULL;
+	flags = pte & 0xFFFULL;
+	return (pte & 1U) != 0;
 }
 
 struct VfPpgttRangeRecord {
@@ -1077,7 +1184,7 @@ void *TglAccel::vfNewPageTableForTask(void *that, void *task)
 		NGGgtt::emptyKernelPpgttBootstrap(
 			kernelTask, sourceIsGlobal, assignedRangeExact, addressMode,
 			destinationRootEmpty,
-			gVfGgttDiagnosticWrites != 0);
+			gVfGgttMutationSeen != 0);
 	if (kernelTask) {
 		// Native Tahoe copies every page in managerRange from the global GGTT.
 		// On this VF that is almost one million uncached MMIO reads over PF owner
