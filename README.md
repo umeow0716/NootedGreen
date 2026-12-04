@@ -79,6 +79,22 @@ The macOS installer removes `AppleIntelTGLGraphics.kext` from
 Debug Kit matching the new build (`kmutil` refuses to rebuild the auxiliary kernel
 collection without it) and rebuild the collection with `kmutil create`.
 
+## Upgrading from NootedGreen
+
+The kext, its bundle identifier and the boot args changed names, so the old
+kext is not replaced in place:
+
+- Remove `NootedGreen.kext` everywhere it is installed (OpenCore `Kernel/Add`
+  and `EFI/OC/Kexts`, `/Library/Extensions`) and rebuild the auxiliary kernel
+  collection without it. With a different bundle identifier both kexts would
+  load and patch the GPU twice.
+- Rename the boot args: `-ngicl` -> `-nyicl`, `ngreenSched=` -> `nysched=`,
+  `-ngreenmediaadapter` -> `-nymediaadapter`, `-NGreenDebug` -> `-nydbg`, and
+  every other `-ng*`/`-ngreen*` arg to `-ny*` (table below).
+- Delete `NootedGreenICLMTLDriver.bundle`, `NootedGreenICLGLDriver.bundle`
+  and `NootedGreenTGLMediaAdapter.bundle` from `/Library/GPUBundles` and
+  install the `NootedYellow*` bundles.
+
 ## Boot args
 
 ICL stack (default):
