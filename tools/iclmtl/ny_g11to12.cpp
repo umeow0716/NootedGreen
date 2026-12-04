@@ -369,21 +369,25 @@ std::string lowerMath2(const std::smatch &m, Ctx &ctx) {
 	const int n = std::max(1, w * 4 / 32);
 	const std::string o = m[8].matched && m[8].length() ? " " + m[8].str() : "";
 	const std::string dst = m[5], s0 = m[6], s1 = m[7], fn = m[2];
+	// A (sat) destination modifier belongs to the final result only: on the
+	// intermediate it clamps inv(b) (or log2 x) to [0, 1], so a/b with b < 1
+	// came out as a (RenderBox's antialiasing coverage d/w).
+	const std::string bare = dst.compare(0, 5, "(sat)") == 0 ? dst.substr(5) : dst;
 	const std::string keep = fn == "pow" ? s1 : s0;
 	std::string treg, tsrc;
 	const auto colon = dst.rfind(':');
 	const std::string ty = colon == std::string::npos ? "f" : dst.substr(colon + 1);
-	if (overlap(dst, keep, n)) {
+	if (overlap(bare, keep, n)) {
 		int t = ctx.tmp(n);
 		treg = "r" + std::to_string(t) + ".0<1>:" + ty;
 		tsrc = "r" + std::to_string(t) + ".0<8;8,1>:" + ty;
 	} else {
 		static const std::regex sub(R"(\.(\d+)<)");
 		std::smatch sm;
-		if (!std::regex_search(dst, sm, sub) || baseReg(dst) < 0)
+		if (!std::regex_search(bare, sm, sub) || baseReg(bare) < 0)
 			throw Fail {"math dst form " + dst};
-		treg = dst;
-		tsrc = "r" + std::to_string(baseReg(dst)) + "." + sm[1].str() + "<8;8,1>:" + ty;
+		treg = bare;
+		tsrc = "r" + std::to_string(baseReg(bare)) + "." + sm[1].str() + "<8;8,1>:" + ty;
 	}
 	if (fn == "pow")
 		return pre + "math.log " + ex + " " + treg + " " + s0 + o + "\n" + pre + "mul " + ex + " " + treg + " " + tsrc + " " + s1 + o +
