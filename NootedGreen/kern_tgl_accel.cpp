@@ -428,10 +428,8 @@ void TglAccel::init() {
 		SYSLOG("ngreen", "TglAccel::init: ICL kext target");
 		lilu.onKextLoadForce(&kextICLFB);
 		lilu.onKextLoadForce(&kextICLHW);
-		if (ngIclArg("-ngiclgo")) {
-			lilu.onKextLoadForce(&kextIOAcceleratorFamily2);
-			lilu.onKextLoadForce(&kextIOPCIFamily);
-		}
+		lilu.onKextLoadForce(&kextIOAcceleratorFamily2);
+		lilu.onKextLoadForce(&kextIOPCIFamily);
 		return;
 	}
 	const bool tglRequested = checkKernelArgument("-ngreentglfb") ||
@@ -534,15 +532,7 @@ static uint64_t vfIclProcessCommandBuffer(void *queue, uint32_t a, uint32_t b) {
 // PPGTT PTE attributes (bit 1 = R/W). Entries synchronized from the global
 // GTT (kernel contexts' stamp pages) carry no R/W bit; Gen11 ignored it but
 // Gen12 faults on the rings' post-sync writes (GuC CAT error). Always R/W.
-static mach_vm_address_t gOrgIclPpgttMap {}, gOrgIclPpgttRemap {}, gOrgIclPpgttDummy {};
-// ICL leaves PPGTT dummy (scratch) PTEs read-only; a stray GPU write there is a
-// GuC CAT. i915 keeps its scratch page writable.
-static bool vfIclPpgttDummy(void *table, const void *range, uint64_t attributes) {
-	static int rw = -1;
-	if (rw < 0)
-		rw = checkKernelArgument("-ngicldummyrw");
-	return FunctionCast(vfIclPpgttDummy, gOrgIclPpgttDummy)(table, range, rw ? attributes | 2 : attributes);
-}
+static mach_vm_address_t gOrgIclPpgttMap {}, gOrgIclPpgttRemap {};
 // IOAccelNewResourceArgs: the private tail at 0xe78 is 0x44 bytes on TGL
 // (args 0xec0) and 0x50 bytes on ICL (args 0xec8). The ICL kext refuses
 // anything shorter, so the TGL VA driver's (ngva) buffers failed with
@@ -656,41 +646,6 @@ static bool vfIclPpgttMap(void *table, const void *range, uint64_t physical, uin
 }
 static bool vfIclPpgttRemap(void *table, const void *range, uint64_t physical, uint64_t attributes) {
 	return FunctionCast(vfIclPpgttRemap, gOrgIclPpgttRemap)(table, range, physical, attributes | 2);
-}
-
-static mach_vm_address_t gOrgNewUserClient {};
-
-// Phase 2: only the process named by ngiclclient= may open the ICL accelerator
-// (a test program; WindowServer stays on the NDRV path).
-static IOReturn vfRejectUserClient(void *that, task_t task, void *id, uint32_t type, IOUserClient **handler) {
-	static char allowed[128] {};
-	static bool parsed = false;
-	if (!parsed) {
-		parsed = true;
-		if (!PE_parse_boot_argn("ngiclclient", allowed, sizeof(allowed)))
-			allowed[0] = '\0';
-	}
-	char name[32] {};
-	proc_selfname(name, sizeof(name));
-	// ngiclclient=name[,name...]
-	bool match = false;
-	for (const char *p = allowed; *p && !match;) {
-		const char *end = strchr(p, ',');
-		const size_t n = end ? static_cast<size_t>(end - p) : strlen(p);
-		match = n && n == strlen(name) && !strncmp(p, name, n);
-		p = end ? end + 1 : p + n;
-	}
-	if (match && gOrgNewUserClient) {
-		// IOGraphicsAccelerator2: +0xc78 bit 1 = enabled, +0x378 display machine
-		// (+0x10c mode change nesting, +0x128 accelerator).
-		auto *dm = getMember<uint8_t *>(that, 0x378);
-		SYSLOG("ngreen", "ICL: user client type %u for %s flags=0x%x dm=%p nest=%u",
-		       type, name, getMember<uint32_t>(that, 0xc78), dm, dm ? getMember<uint32_t>(dm, 0x10c) : 0);
-		return FunctionCast(vfRejectUserClient, gOrgNewUserClient)(that, task, id, type, handler);
-	}
-	if (handler)
-		*handler = nullptr;
-	return kIOReturnUnsupported;
 }
 
 static void *vfRejectPhysicalFramebufferProbe(void *, void *, int *) {
@@ -828,18 +783,6 @@ bool TglAccel::processIclFramebuffer(KernelPatcher &patcher, size_t index, mach_
 	return true;
 }
 
-// Until every layout entry and patch group is ported, the ICL accelerator is kept
-// from probing: native start on a VF touches PF-only MMIO.
-bool TglAccel::processIclAccelerator(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
-	const bool layout = ngLayoutComplete(true);
-	SYSLOG("ngreen", "ICL accelerator loaded: layout %s; probe rejected (port incomplete)",
-	       layout ? "complete" : "incomplete");
-	KernelPatcher::RouteRequest reject {"__ZN16IntelAccelerator5probeEP9IOServicePi", vfRejectPhysicalFramebufferProbe};
-	PANIC_COND(!patcher.routeMultiple(index, &reject, 1, address, size), "ngreen",
-		"Cannot contain the ICL accelerator");
-	return true;
-}
-
 bool TglAccel::processKext(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
 	if (index == kextIOPCIFamily.loadIndex) {
 		if (!this->ioPciConfigureInterrupts)
@@ -856,15 +799,6 @@ bool TglAccel::processKext(KernelPatcher &patcher, size_t index, mach_vm_address
 	if (index == kextIOAcceleratorFamily2.loadIndex) {
 		if (!OSCompareAndSwap(0, 1, &gIoAccelProcessing))
 			return true;
-		// Until the ICL UMD emits Gen12 work (migration phase 2), keep user space
-		// off the ICL accelerator; -ngicluser lifts this.
-		if (ngKext == NGKext::ICL && !ngIclArg("-ngicluser")) {
-			KernelPatcher::RouteRequest noUser {"__ZN22IOGraphicsAccelerator213newUserClientEP4taskPvjPP12IOUserClient",
-				vfRejectUserClient, gOrgNewUserClient};
-			PANIC_COND(!patcher.routeMultiple(index, &noUser, 1, address, size), "ngreen",
-				"Cannot block ICL user clients");
-			SYSLOG("ngreen", "ICL: user clients blocked (kernel-only bring-up)");
-		}
 		vfIclRegisterSysctl(); // debug sysctls (batch dumps) in both modes
 		ngIopFamilyKext(patcher, index, address, size);
 		V373::install(patcher);
@@ -1004,8 +938,6 @@ bool TglAccel::processKext(KernelPatcher &patcher, size_t index, mach_vm_address
 
 	if (index == kextICLFB.loadIndex)
 		return processIclFramebuffer(patcher, index, address, size);
-	if (index == kextICLHW.loadIndex && !ngIclArg("-ngiclgo"))
-		return processIclAccelerator(patcher, index, address, size);
 
 	const bool physicalFramebuffer = index == kextG11FBT.loadIndex ||
 		index == kextG11FBTA.loadIndex;
@@ -2547,7 +2479,6 @@ bool TglAccel::processKext(KernelPatcher &patcher, size_t index, mach_vm_address
 				{"__ZN21IGAccelDisplayMachine20displayModeDidChangeEv", vfDisplayModeChange},
 				{"__ZN31IGHardwarePerProcessPageTable648mapRangeERK14IGAddressRangeyy", vfIclPpgttMap, gOrgIclPpgttMap},
 				{"__ZN31IGHardwarePerProcessPageTable6410remapRangeERK14IGAddressRangeyy", vfIclPpgttRemap, gOrgIclPpgttRemap},
-				{"__ZN31IGHardwarePerProcessPageTable6413mapRangeDummyERK14IGAddressRangey", vfIclPpgttDummy, gOrgIclPpgttDummy},
 				{"__ZN15IGAccelResource10initializeEP22IOAccelNewResourceArgsy", vfIclResourceInit, gOrgIclResourceInit},
 				{"__ZN16IGAccelCLContext38process_token_IndirectStateBaseAddressER24IOAccelCommandStreamInfo", vfIclTokSba, gOrgIclTokSba},
 				{"__ZN16IGAccelCLContext26process_token_MILoadRegMemER24IOAccelCommandStreamInfo", vfIclTokLrm, gOrgIclTokLrm},
@@ -3242,22 +3173,12 @@ bool TglAccel::start(void *that, void *provider)
 		// Phase 2: Metal loads the NootedGreen front bundle
 		// (/Library/GPUBundles), which wraps Apple's ICL driver and translates
 		// its Gen11 kernels for Gen12.
-		if (ngIclArg("-ngiclfront")) {
-			service->setProperty("MetalPluginName", "NootedGreenICLMTLDriver");
-			SYSLOG("ngreen", "ICL: MetalPluginName -> NootedGreenICLMTLDriver");
-		}
-		// Apple's ICL GL driver compiles Gen11 shaders the gate cannot run
-		// (no GL translator yet): without a GL bundle, OpenGL uses Apple's
-		// software renderer, which is correct. -ngiclgl keeps the bundle.
-		if (ngIclArg("-ngiclglfront")) {
-			// GL front bundle (/Library/GPUBundles): wraps Apple's ICL GL driver
-			// and translates its compiled shaders.
-			service->setProperty("IOGLBundleName", "NootedGreenICLGLDriver");
-			SYSLOG("ngreen", "ICL: IOGLBundleName -> NootedGreenICLGLDriver");
-		} else if (!checkKernelArgument("-ngiclgl")) {
-			service->removeProperty("IOGLBundleName");
-			SYSLOG("ngreen", "ICL: IOGLBundleName removed; OpenGL renders in software");
-		}
+		service->setProperty("MetalPluginName", "NootedGreenICLMTLDriver");
+		SYSLOG("ngreen", "ICL: MetalPluginName -> NootedGreenICLMTLDriver");
+		// GL front bundle (/Library/GPUBundles): wraps Apple's ICL GL driver
+		// and translates its compiled shaders.
+		service->setProperty("IOGLBundleName", "NootedGreenICLGLDriver");
+		SYSLOG("ngreen", "ICL: IOGLBundleName -> NootedGreenICLGLDriver");
 	}
 
 	if (vfActive) {

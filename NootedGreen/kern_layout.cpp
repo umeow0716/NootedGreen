@@ -6,8 +6,6 @@
 
 NGKext ngKext = NGKext::TGL;
 
-bool ngIclArg(const char *name) { return ngKext == NGKext::ICL || checkKernelArgument(name); }
-
 namespace {
 	struct Entry {
 		uint16_t cls;

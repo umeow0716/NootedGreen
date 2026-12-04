@@ -234,7 +234,6 @@ struct VfGucContext {
 	// kind. They live in the hardware context, so later batches may rely on
 	// them (TGL VPHAL batches leave the instruction base unmodified).
 	uint64_t iclBases[4];
-	bool iclDisplayRt, iclTiledRt;
 	// V405: a memory CAT banned this context: its later batches are dropped
 	// (ring stamps still complete), so a faulting kernel cannot replay.
 	bool catBanned;
@@ -661,10 +660,6 @@ static inline uint64_t vfLrcPpgttRoot(volatile uint32_t *regs) {
 	return seen ? (hi << 32 | lo) : 0;
 }
 extern char gIclKernelStatus[96];
-// ICL cross-engine wait buffers (GGTT), see vfInsertCrossEngineWaits.
-constexpr uint32_t kVfWaitSlots = 512, kVfWaitSlotDwords = 32, kVfWaitMaxProducers = 6;
-extern uint32_t *gVfWaitPoolCpu;
-extern uint64_t gVfWaitPoolGpu;
 bool vfIclDumpWanted();
 void vfIclProbeBatch(uint32_t id, uint64_t root, uint64_t bb);
 void vfIclNoteHungBatch(uint32_t id, uint64_t bb);

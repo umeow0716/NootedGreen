@@ -115,10 +115,7 @@ static void vfBuildRcsPrologue(uint32_t *b, bool gl = false, uint64_t readback =
 	// compute); its first batch then hung with only CS and SDE busy. Flush
 	// (RT, depth, DC, CS stall) and select 3D as Apple's batches do.
 	const uint32_t select[] {0x7A000004, 0x00101021, 0, 0, 0, 0, 0x69041310};
-	const bool iclNoSelect = ngKext == NGKext::ICL && checkKernelArgument("-ngiclnosel");
 	for (auto v : select) b[n++] = v;
-	if (iclNoSelect)
-		b[n - 1] = 0; // MI_NOOP instead of PIPELINE_SELECT
 	// ICL UMD: every command buffer copies its kernels and dynamic state into
 	// reused heaps at the same addresses; Gen11 batches never invalidate the
 	// instruction/state caches, so stale kernels ran. Invalidate them (and the
@@ -180,13 +177,12 @@ static void vfBuildRcsPrologue(uint32_t *b, bool gl = false, uint64_t readback =
 	// first run inherits another L3 partition (host 0xb0000040, default
 	// 0xd0000020) hung its first draw (NotificationCenter, "bad boots").
 	const uint32_t l3[] {0x11000005, 0xB134, 0x88000020, 0xB138, 0x40000040, 0x2084, 0x0F5E0346};
-	if (ngKext != NGKext::ICL || !checkKernelArgument("-ngiclnol3"))
-		for (auto v : l3) b[n++] = v;
+	for (auto v : l3) b[n++] = v;
 	// ICL UMD batches carry Gen11 depth/stencil/HiZ/TE commands, which the
 	// batch patcher turns into MI_NOOPs when they are null; set the Gen12 null
 	// forms here: null depth (D32_FLOAT), null stencil (8 dwords), null HiZ,
 	// TE disabled (5 dwords).
-	if (ngKext == NGKext::ICL && !iclNoSelect && !gl) {
+	if (ngKext == NGKext::ICL && !gl) {
 		const uint32_t nulls[] {0x78050006, (7U << 29) | (1U << 24), 0, 0, 0, 0, 0, 0,
 		                        0x78060006, 7U << 29, 0, 0, 0, 0, 0, 0,
 		                        0x78070003, 0, 0, 0, 0,
@@ -195,7 +191,6 @@ static void vfBuildRcsPrologue(uint32_t *b, bool gl = false, uint64_t readback =
 	}
 	// 3DSTATE_SUBSLICE_HASH_TABLE, slice 0 on TABLE_0, two- and three-way
 	// tables from intel_compute_pixel_hash_table_3way(8, 16, 2, 2, 0).
-	if (!iclNoSelect) {
 	b[n++] = 0x791F000C;
 	b[n++] = 2;
 	uint32_t *twoWay = b + n, *threeWay = b + n + 4;
@@ -217,7 +212,6 @@ static void vfBuildRcsPrologue(uint32_t *b, bool gl = false, uint64_t readback =
 		b[n++] = 0;
 		b[n++] = 0;
 		b[n++] = 0;
-	}
 	}
 	// Debug readback of workaround registers into the prologue page.
 	if (ngKext == NGKext::ICL) {
@@ -424,21 +418,6 @@ uint32_t TglAccel::vfCreateUkContext(void *that, uint64_t owner, int priority) {
 	if (traceBootstrap)
 		SYSLOG("ngreen", "V248: mapped first VF proxy process backing GGTT=0x%llx",
 		       static_cast<unsigned long long>(backingGpu));
-	if (ngKext == NGKext::ICL && !gVfWaitPoolCpu) {
-		const size_t bytes = kVfWaitSlots * kVfWaitSlotDwords * 4;
-		auto *pool = reinterpret_cast<SharedFactory>(callback->vfSharedMappedBufferWithOptions)(task, bytes, 2, 0);
-		auto *cpu = pool ? reinterpret_cast<uint32_t *>(getVirtual(pool)) : nullptr;
-		const uint64_t gpu = pool ? getGpu(pool) : 0;
-		if (cpu && NGGgtt::mappedBacking(reinterpret_cast<uint64_t>(cpu), getMember<uint64_t>(pool, kVfMappedBufferLengthOffset),
-		                                bytes, gpu, gVfGGTTBase, gVfGGTTSize, kGucGgttTop)) {
-			bzero(cpu, bytes);
-			gVfWaitPoolGpu = gpu;
-			gVfWaitPoolCpu = cpu;
-			SYSLOG("ngreen", "ICLWAIT: cross-engine wait pool at GGTT 0x%llx", static_cast<unsigned long long>(gpu));
-		} else if (pool) {
-			pool->release();
-		}
-	}
 	if (!gVfRcsPrologue) {
 		auto *prologue = reinterpret_cast<SharedFactory>(
 			callback->vfSharedMappedBufferWithOptions)(task, PAGE_SIZE, 2, 0);
@@ -1427,7 +1406,6 @@ bool TglAccel::vfAttachContextDesc(void *that, const uint32_t *descriptor) {
 	auto &entry = gVfContexts[gucId];
 	entry.iclGlLrca = 0; // a reused id/LRCA starts as a Metal context
 	for (auto &b : entry.iclBases) b = 0;
-	entry.iclDisplayRt = entry.iclTiledRt = false;
 	entry.catBanned = false;
 	if (registered && policySet && entry.state == kVfGucContextRegistering)
 		entry.state = kVfGucContextRegistered;
@@ -1982,13 +1960,7 @@ bool TglAccel::vfSubmitWorkItem(void *that, unsigned int legacyContextId,
 		iclMedia = !checkKernelArgument("-ngiclnomedia");
 	const bool videoEngine = gVfContexts[slot].engineClass == 1 || gVfContexts[slot].engineClass == 2;
 	vfSlowMark("pregate");
-	static int iclDry = -1, iclProbe = -1;
-	if (iclDry < 0) {
-		iclDry = ngIclArg("-ngicldry");
-		iclProbe = checkKernelArgument("-ngiclprobe");
-	}
-	if (ngKext == NGKext::ICL && gVfContexts[slot].contextBacking && !(iclMedia && videoEngine) &&
-	    iclDry) {
+	if (ngKext == NGKext::ICL && gVfContexts[slot].contextBacking && !(iclMedia && videoEngine)) {
 		auto getter = reinterpret_cast<uint8_t *(*)(void *)>(callback->vfSharedMappedBufferGetVirtualAddress);
 		auto *image = getter(gVfContexts[slot].contextBacking);
 		auto *regs = image ? reinterpret_cast<volatile uint32_t *>(image + 0x1000) : nullptr;
@@ -2017,46 +1989,6 @@ bool TglAccel::vfSubmitWorkItem(void *that, unsigned int legacyContextId,
 		                 ringSize, previousRingTail, ringTail, getter,
 		                 reinterpret_cast<uint64_t (*)(void *)>(callback->vfMappedBufferGetGPUVirtualAddress));
 		vfSlowMark("stamps");
-		if (ngKext == NGKext::ICL && static_cast<uint32_t>(hwCsType) == 0 && iclProbe) {
-			// Debug: unmapped addresses in a new render context's first batches.
-			auto *img = gVfContexts[slot].contextBacking ? getter(gVfContexts[slot].contextBacking) : nullptr;
-			auto *regs = img ? reinterpret_cast<volatile uint32_t *>(img + 0x1000) : nullptr;
-			const uint64_t root = vfLrcPpgttRoot(regs);
-			auto *r = reinterpret_cast<volatile uint32_t *>(getter(ringBacking));
-			const uint32_t words = ringSize / 4, mask = words - 1;
-			for (uint32_t i = previousRingTail / 4 & mask, guard = 0; r && root && words && !(words & mask) && i != (ringTail / 4 & mask) && guard < 1024;
-			     i = (i + 1) & mask, guard++)
-				if (r[i] == 0x18800101)
-					vfIclProbeBatch(slot, root & 0x7FFFFFF000ULL, r[(i + 1) & mask] | (static_cast<uint64_t>(r[(i + 2) & mask] & 0xFFFF) << 32));
-				else if (r[i] == 0x7A000004 && ((r[(i + 1) & mask] >> 14) & 3) && !(r[(i + 1) & mask] & (1U << 24))) {
-					uint32_t v;
-					const uint64_t va = r[(i + 2) & mask] | (static_cast<uint64_t>(r[(i + 3) & mask] & 0xFFFF) << 32);
-					if (!vfPpgttRead(root & 0x7FFFFFF000ULL, va, &v, 1))
-						SYSLOG("ngreen", "ICLPROBE: id=%u ring +%x PIPE_CONTROL target %llx NOT MAPPED", slot, i * 4,
-						       static_cast<unsigned long long>(va));
-				}
-		}
-		if (gVfCatContext != ~0U && gVfCatContext < gVfContextCapacity && iclProbe) {
-			// Debug: after a CAT, probe the faulting context's whole ring now
-			// (an address unmapped since its submission means early completion).
-			const uint32_t cat = gVfCatContext;
-			gVfCatContext = ~0U;
-			static uint32_t catProbes = 0;
-			auto &ce = gVfContexts[cat];
-			if (catProbes++ < 4 && ce.contextBacking && ce.ringBacking) {
-				auto *img = getter(ce.contextBacking);
-				auto *regs = img ? reinterpret_cast<volatile uint32_t *>(img + 0x1000) : nullptr;
-				const uint64_t root = vfLrcPpgttRoot(regs);
-				auto *r = reinterpret_cast<volatile uint32_t *>(getter(ce.ringBacking));
-				const uint32_t bytes = static_cast<uint32_t>(getMember<uint64_t>(ce.ringBacking, kVfMappedBufferLengthOffset));
-				SYSLOG("ngreen", "ICLPROBE: CAT id=%u probing ring (%u bytes) head=%x tail=%x", cat, bytes,
-				       img ? *reinterpret_cast<volatile uint32_t *>(img + 0x1014) : 0, img ? *reinterpret_cast<volatile uint32_t *>(img + 0x101C) : 0);
-				for (uint32_t i = 0; r && root && i + 2 < bytes / 4; i++)
-					if (r[i] == 0x18800101)
-						vfIclProbeBatch(cat, root & 0x7FFFFFF000ULL, r[i + 1] | (static_cast<uint64_t>(r[i + 2] & 0xFFFF) << 32));
-				SYSLOG("ngreen", "ICLPROBE: CAT id=%u ring probe done", cat);
-			}
-		}
 		if (gVfCatContext == slot) {
 			static uint32_t catWalks = 0;
 			gVfCatContext = ~0U;

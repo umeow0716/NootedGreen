@@ -223,113 +223,17 @@ void vfDumpPsSurfaces(uint32_t id, uint64_t root, volatile uint32_t *page, uint6
 // L3CNTLREG write is removed. Anything else is still dropped.
 
 namespace {
-	struct IclIsaEntry {
-		uint32_t g11Len, g12Len;
-		uint8_t *g11, *g12;
-	};
-	constexpr uint32_t kIclIsaMax = 64;
-	IclIsaEntry gIclIsa[kIclIsaMax];
-	volatile UInt32 gIclIsaCount, gIclIsaWriting;
-
-	int iclIsaSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
-		if (!req->newptr) {
-			const uint32_t count = gIclIsaCount;
-			return SYSCTL_OUT(req, &count, sizeof(count));
-		}
-		const size_t len = req->newlen;
-		if (len < 12 || len > 0x10000)
-			return EINVAL;
-		auto *buf = static_cast<uint8_t *>(IOMalloc(len));
-		if (!buf)
-			return ENOMEM;
-		int err = SYSCTL_IN(req, buf, len);
-		uint32_t hdr[3] {};
-		if (!err)
-			memcpy(hdr, buf, sizeof(hdr));
-		if (!err && (hdr[0] != 0x5349474E || !hdr[1] || hdr[2] > hdr[1] || 12ULL + hdr[1] + hdr[2] != len))
-			err = EINVAL;
-		if (!err && !OSCompareAndSwap(0, 1, &gIclIsaWriting))
-			err = EBUSY;
-		if (err) {
-			IOFree(buf, len);
-			return err;
-		}
-		if (gIclIsaCount >= kIclIsaMax) {
-			gIclIsaWriting = 0;
-			IOFree(buf, len);
-			return ENOSPC;
-		}
-		auto &e = gIclIsa[gIclIsaCount];
-		e.g11Len = hdr[1];
-		e.g12Len = hdr[2];
-		e.g11 = buf + 12;
-		e.g12 = buf + 12 + hdr[1];
-		__atomic_thread_fence(__ATOMIC_SEQ_CST);
-		OSIncrementAtomic(&gIclIsaCount);
-		gIclIsaWriting = 0;
-		SYSLOG("ngreen", "ICLRUN: ISA entry %u: gen11 %u bytes -> gen12 %u bytes", gIclIsaCount, hdr[1], hdr[2]);
-		return 0;
-	}
-
-	// debug.ngicl_peek: in {u64 va, u32 ctx} -> out 4096 bytes at va in that
-	// context's PPGTT (root recorded at its last submission).
+	// Last PPGTT root of each context (by id), for hung-batch reports.
 	struct { uint32_t id; uint64_t root; } gIclRoots[256];
-	uint64_t gIclDumpRoot = 0; // last context root of debug.ngicl_dumpproc (peek ctx 0)
-	int iclPeekSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
-		struct { uint64_t va; uint32_t ctx, pad; } in {};
-		if (!req->newptr || req->newlen != sizeof(in))
-			return EINVAL;
-		int err = SYSCTL_IN(req, &in, sizeof(in));
-		if (err)
-			return err;
-		const auto &slot = gIclRoots[in.ctx % 256];
-		const uint64_t root = in.ctx ? (slot.id == in.ctx ? slot.root : 0) : gIclDumpRoot;
-		if (!root)
-			return ENOENT;
-		static uint32_t page[1024];
-		if (!vfPpgttRead(root, in.va, page, 1024))
-			return EFAULT;
-		return SYSCTL_OUT(req, page, sizeof(page));
-	}
-	SYSCTL_PROC(_debug, OID_AUTO, ngicl_peek, CTLTYPE_OPAQUE | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, iclPeekSysctl, "S", "");
-	SYSCTL_PROC(_debug, OID_AUTO, ngicl_isa, CTLTYPE_OPAQUE | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, iclIsaSysctl, "S", "");
 	// debug.ngicl_dumpproc=name: dump every batch that process submits.
 	char gIclDumpProc[32];
-	uint32_t gIclDumpBoot;
-	int gIclNoopMask;
-	SYSCTL_INT(_debug, OID_AUTO, ngicl_noopmask, CTLFLAG_RW | CTLFLAG_LOCKED, &gIclNoopMask, 0, "");
 	// debug.ngicl_rawdump=N: log the next N batches of debug.ngicl_dumpproc
 	// verbatim, before and after patching.
 	int gIclRawDump;
 	SYSCTL_INT(_debug, OID_AUTO, ngicl_rawdump, CTLFLAG_RW | CTLFLAG_LOCKED, &gIclRawDump, 0, "");
 	SYSCTL_STRING(_debug, OID_AUTO, ngicl_dumpproc, CTLFLAG_RW | CTLFLAG_LOCKED, gIclDumpProc, sizeof(gIclDumpProc), "");
-	// debug.ngicl_exp: experimental command rewrites for processes named
-	// debug.ngicl_expproc (all processes when empty).
-	int gIclExp;
-	char gIclExpProc[32];
-	SYSCTL_INT(_debug, OID_AUTO, ngicl_exp, CTLFLAG_RW | CTLFLAG_LOCKED, &gIclExp, 0, "");
-	SYSCTL_STRING(_debug, OID_AUTO, ngicl_expproc, CTLFLAG_RW | CTLFLAG_LOCKED, gIclExpProc, sizeof(gIclExpProc), "");
 	// debug.ngicl_kernels: result of the built-in kernel replacement.
 	SYSCTL_STRING(_debug, OID_AUTO, ngicl_kernels, CTLFLAG_RD | CTLFLAG_LOCKED, gIclKernelStatus, sizeof(gIclKernelStatus), "");
-
-	// Table entry for a kernel image (Gen11 original or already rewritten);
-	// translated tells which.
-	const IclIsaEntry *iclIsaFind(const uint32_t *kernel, uint32_t bytes, bool &translated) {
-		const uint32_t count = gIclIsaCount;
-		__atomic_thread_fence(__ATOMIC_SEQ_CST);
-		for (uint32_t i = 0; i < count; i++) {
-			const auto &e = gIclIsa[i];
-			if (e.g11Len <= bytes && !memcmp(kernel, e.g11, e.g11Len)) {
-				translated = false;
-				return &e;
-			}
-			if (e.g12Len <= bytes && !memcmp(kernel, e.g12, e.g12Len)) {
-				translated = true;
-				return &e;
-			}
-		}
-		return nullptr;
-	}
 
 	bool vfPpgttWrite(uint64_t root, uint64_t va, const uint32_t *in, uint32_t count) {
 		for (uint32_t i = 0; i < count;) {
@@ -374,18 +278,10 @@ void vfIclRegisterSysctl() {
 	static bool done = false;
 	if (!done) {
 		done = true;
-		sysctl_register_oid(&sysctl__debug_ngicl_isa);
 		sysctl_register_oid(&sysctl__debug_ngicl_dumpproc);
-		sysctl_register_oid(&sysctl__debug_ngicl_exp);
-		sysctl_register_oid(&sysctl__debug_ngicl_expproc);
-		sysctl_register_oid(&sysctl__debug_ngicl_noopmask);
 		sysctl_register_oid(&sysctl__debug_ngicl_rawdump);
 		sysctl_register_oid(&sysctl__debug_ngicl_kernels);
-		sysctl_register_oid(&sysctl__debug_ngicl_peek);
 		sysctl_register_oid(&sysctl__debug_ngva_dump);
-		// ngicldump=<proc>: dump that process's first batches from boot.
-		if (PE_parse_boot_argn("ngicldump", gIclDumpProc, sizeof(gIclDumpProc)))
-			gIclDumpBoot = 48;
 	}
 }
 
@@ -434,16 +330,8 @@ namespace {
 		uint32_t len;
 		bool renderEngine;
 		bool dumpState = false;
-		int exp = 0;
-		bool displayRt = false; // the last PS binding table's bt[0] has Surface Pitch 0x3FFFF
-		bool tiledRt = false;   // ... and is a Y-tiled 2D surface
-		bool sawBtp = false;    // a PS binding table pointer was seen in this batch
-		bool deferred = false;  // EXPERIMENT exp&0x2000000: GPU-written 3D state (mesh emulation)
 		uint64_t dynamicBase = 0, instructionBase = 0, surfaceBase = 0, generalBase = 0;
 		uint32_t iddStart = 0, kernels = 0, shaders = 0, blits = 0, noops = 0;
-		const IclIsaEntry *todo[8] {};
-		uint64_t todoVa[8] {};
-		uint32_t todoCount = 0;
 		struct Edit {
 			uint32_t at, count, value[2];
 			bool noop;
@@ -740,8 +628,6 @@ namespace {
 			}
 			// STENCIL_BUFFER
 			const bool stencil = st[1] >> 31;
-			if (stencil && checkKernelArgument("-ngiclnostencil"))
-				return refuse("stencil buffer enabled", at[2]), 0;
 			out[n++] = 0x78060006;
 			// Gen11 stencil is W-tiled, its pitch field twice the row width;
 			// Gen12 stores stencil Y-tiled with the real pitch. Kept as is, the
@@ -798,11 +684,8 @@ namespace {
 		// The front bundle fixes the texture's cached states at the source (that
 		// also covers the bindless heap); this is the kernel-side backstop.
 		void fixPitch(uint32_t table, uint32_t op) {
-			static int off = -1;
-			if (off < 0)
-				off = checkKernelArgument("-ngiclnopitch");
 			uint32_t bt[16] {};
-			if (off || !vfPpgttRead(root, surfaceBase + table, bt, 16))
+			if (!vfPpgttRead(root, surfaceBase + table, bt, 16))
 				return;
 			for (uint32_t e = 0; e < 16; e++) {
 				uint32_t ss[4] {};
@@ -820,36 +703,20 @@ namespace {
 			}
 		}
 		// The kernel at instruction base + ksp must be a Gen12 translation.
-		bool kernelOk(uint64_t ksp, uint32_t at, bool allowTable) {
-			static uint32_t kernel[4096];
+		bool kernelOk(uint64_t ksp, uint32_t at) {
+			uint32_t kernel[4];
 			// Translator marker: compacted (W) mov (8|M0) r127.0<1>:f r127.0<8;8,1>:f,
 			// or the older uncompacted mov null 0x4E474B31.
 			static const uint32_t kMarker[2] = {0x647f0061, 0x00107f00};
 			static const uint32_t kOldMarker[4] = {0x80000061, 0x00014220, 0x00000000, 0x4E474B31};
-			if (deferred && !allowTable)
-				return true; // the GPU writes this segment's STATE_BASE_ADDRESS before it runs
 			if (!instructionBase)
 				return refuse("shader before STATE_BASE_ADDRESS", at);
 			const uint64_t va = instructionBase + (ksp & ~0x3FULL);
-			const uint32_t room = allowTable ? 4096 - static_cast<uint32_t>((va & 0xFFF) / 4) : 4;
-			if (!vfPpgttRead(root, va, kernel, room))
+			if (!vfPpgttRead(root, va, kernel, 4))
 				return refuse("kernel unmapped", at);
 			if (!memcmp(kernel, kMarker, sizeof(kMarker)) || !memcmp(kernel, kCallMarker, sizeof(kCallMarker)) ||
-			    (room >= 4 && !memcmp(kernel, kOldMarker, sizeof(kOldMarker))))
+			    !memcmp(kernel, kOldMarker, sizeof(kOldMarker)))
 				return true;
-			if (allowTable) {
-				bool translated = false;
-				const auto *e = iclIsaFind(kernel, room * 4, translated);
-				if (e) {
-					if (!translated) {
-						if (todoCount >= 8)
-							return refuse("too many table kernels", at);
-						todo[todoCount] = e;
-						todoVa[todoCount++] = va;
-					}
-					return true;
-				}
-			}
 			static uint32_t logs = 0;
 			logs++;
 			char self[24] {};
@@ -881,22 +748,6 @@ namespace {
 					blits++;
 					k += cl;
 					continue;
-				}
-				if (dumpState && gIclNoopMask) {
-					// Bisect: NOOP selected one-time 3D state in the dumped process.
-					const uint32_t o = dw >> 16;
-					const int bit = o == 0x680B ? 0 : o == 0x780D ? 1 : o == 0x791C ? 2 : o == 0x7900 ? 3 : o == 0x7811 ? 4 :
-					                o == 0x7852 ? 5 : (o == 0x784C || o == 0x7904 || o == 0x790A || o == 0x7906 || o == 0x7907 || o == 0x7908 || o == 0x7911 || o == 0x7902 || o == 0x790C) ? 6 :
-					                (o >= 0x7912 && o <= 0x7916) ? 7 : (o >= 0x7830 && o <= 0x7833) ? 8 : o == 0x7818 ? 9 :
-					                -1;
-					if (bit >= 0 && (gIclNoopMask & (1 << bit))) {
-						if (!noop(k, cl))
-							return false;
-						prev[1] = prev[0];
-						prev[0] = k;
-						k += cl;
-						continue;
-					}
 				}
 				if ((op == 0x7810 || op == 0x7820 || op == 0x781D || op == 0x7811 || op == 0x781B) && cl > 5 && (batch[k + 4] | batch[k + 5])) {
 					static uint32_t scratchLogs = 0;
@@ -936,54 +787,7 @@ namespace {
 					if (crumb && (!rewrite(k + 2, crumbSlot(id)) || !rewrite(k + 4, (crumbSerial << 12) | (crumbs++ & 0xFFF)) || !rewrite(k + 5, id)))
 						return false;
 				}
-				if (op == 0x782A)
-					sawBtp = true;
-				if ((exp & 8192) && op == 0x7B00 && !sawBtp) {
-					static uint32_t dumps = 0;
-					if (dumps < 2) {
-						dumps++;
-						SYSLOG("ngreen", "ICLNOBTP: ctx=%u bb=%llx draw at +%x, %u dwords", id, static_cast<unsigned long long>(bb), k * 4, len);
-						for (uint32_t d = 0; d < len && d < 2048; d += 8)
-							SYSLOG("ngreen", "ICLNOBTP: +%04x: %08x %08x %08x %08x %08x %08x %08x %08x", d * 4, batch[d], d + 1 < len ? batch[d + 1] : 0,
-							       d + 2 < len ? batch[d + 2] : 0, d + 3 < len ? batch[d + 3] : 0, d + 4 < len ? batch[d + 4] : 0,
-							       d + 5 < len ? batch[d + 5] : 0, d + 6 < len ? batch[d + 6] : 0, d + 7 < len ? batch[d + 7] : 0);
-					}
-				}
-				if (exp && op == 0x782A && surfaceBase) {
-					uint32_t b0 = 0, ss3[4] {};
-					displayRt = vfPpgttRead(root, surfaceBase + (batch[k + 1] & 0xFFE0), &b0, 1) && b0 &&
-					            vfPpgttRead(root, surfaceBase + (b0 & ~0x3FU), ss3, 4) &&
-					            ((ss3[3] & 0x3FFFF) == 0x3FFFF || (ss3[0] == 0x33017000 && ss3[2] == 0x0437077f));
-					tiledRt = b0 && (ss3[0] >> 29) == 1 && ((ss3[0] >> 12) & 3) == 3;
-					if ((exp & 8192) && !displayRt && !tiledRt) {
-						static uint32_t rtLogs = 0;
-						uint32_t bt[6] {}, ss[16] {};
-						if (rtLogs < 48 && vfPpgttRead(root, surfaceBase + (batch[k + 1] & 0xFFE0), bt, 6)) {
-							rtLogs++;
-							SYSLOG("ngreen", "ICLRT: ctx=%u bb=%llx +%x btp=%x bt %x %x %x %x %x %x", id, static_cast<unsigned long long>(bb), k * 4,
-							       batch[k + 1], bt[0], bt[1], bt[2], bt[3], bt[4], bt[5]);
-							for (uint32_t e = 0; e < 6; e++)
-								if (bt[e] && vfPpgttRead(root, surfaceBase + (bt[e] & ~0x3FU), ss, 16))
-									SYSLOG("ngreen", "ICLRT: ctx=%u bb=%llx +%x bt[%u] ss %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x",
-									       id, static_cast<unsigned long long>(bb), k * 4, e, ss[0], ss[1], ss[2], ss[3], ss[4], ss[5], ss[6], ss[7], ss[8],
-									       ss[9], ss[10], ss[11]);
-						}
-					}
-				}
-				if (exp && (((exp & 512) && op == 0x7B00) || ((exp & 1024) && op == 0x7105) || ((exp & 2048) && op == 0x7B00 && displayRt) ||
-				            ((exp & 4096) && op == 0x7B00 && !displayRt) || ((exp & 16384) && op == 0x7B00 && !displayRt && tiledRt) ||
-				            ((exp & 32768) && op == 0x7B00 && !displayRt && !tiledRt))) {
-					if (!noop(k, cl))
-						return false;
-				} else if (exp && op == 0x7B00 && cl == 10) {
-					if ((exp & 1) && !(rewrite(k, (dw & ~0xFFU) | 5) && noop(k + 7, 3)))
-						return false;
-					if ((exp & 2) && !rewrite(k, dw | (1U << 11)))
-						return false;
-				} else if (exp && (((exp & 4) && op == 0x7855) || ((exp & 8) && op == 0x7856))) {
-					if (!noop(k, cl))
-						return false;
-				} else if (op == 0x7830 && cl == 2 && k + 8 <= len && batch[k + 2] >> 16 == 0x7831 &&
+				if (op == 0x7830 && cl == 2 && k + 8 <= len && batch[k + 2] >> 16 == 0x7831 &&
 				           batch[k + 4] >> 16 == 0x7832 && batch[k + 6] >> 16 == 0x7833 &&
 				           (batch[k + 2] & 0xFF) == 0 && (batch[k + 4] & 0xFF) == 0 && (batch[k + 6] & 0xFF) == 0 &&
 				           ((batch[k + 3] | batch[k + 5]) & 0xFFFF)) {
@@ -1010,28 +814,9 @@ namespace {
 					const uint32_t nv = (start / 8192) << 25 | (v & 0x01FF0000) | n;
 					if (nv != v && !rewrite(k + 1, nv))
 						return false;
-				} else if (exp && (exp & 16) && op == 0x780C) {
-					if (!rewrite(k, dw & ~(1U << 11)))
-						return false;
 				}
 				if (dw == 0x79190002 && renderEngine && k + 1 < len && (batch[k + 1] & (1U << 11)))
 					vfIclMarkGlContext(id); // binding table pool enabled: context keeps 3D state
-				if (dw == 0x61010014 && (exp & 0x2000000) && renderEngine && k + 11 < len && !(batch[k + 1] & 1) && !(batch[k + 10] & 1) &&
-				    batch[k + 10]) {
-					// EXPERIMENT: Apple's mesh emulation writes a STATE_BASE_ADDRESS
-					// template (heap offsets, no modify bits) that its compute
-					// kernels complete on the GPU. Its shaders cannot be checked
-					// here; Gen12's command pre-parser must not run ahead of the
-					// GPU writes (the first of the batch's duplicate PIPE_CONTROLs
-					// becomes MI_ARB_CHECK pre-parser disable; the prologue
-					// re-enables it).
-					if (!deferred && len > 12 && (batch[0] >> 16) == 0x7a00 && (batch[6] >> 16) == 0x7a00) {
-						const uint32_t off[6] = {0x02800101, 0, 0, 0, 0, 0};
-						if (!block(0, off, 6))
-							return false;
-					}
-					deferred = true;
-				}
 				// STATE_BASE_ADDRESS: Metal emits 22 dwords, OpenCL the 16-dword
 				// form; the bases the gate needs (dw1-11) have the same layout.
 				if (op == 0x6101 && cl >= 12) {
@@ -1056,11 +841,6 @@ namespace {
 						         (reg >= 0x2420 && reg < 0x244C) || (reg >= 0x2500 && reg < 0x250C);
 					}
 					if (!csMath && !noop(k, cl))
-						return false;
-				} else if (dw == 0x78130002 && checkKernelArgument("-ngiclderef")) {
-					// 3DSTATE_SF: Gen12 Deref Block Size (dw2 bits 30:29) is 0
-					// (32 handles) in Gen11 batches; per-poly is always valid.
-					if (((batch[k + 2] >> 29) & 3) == 0 && !rewrite(k + 2, batch[k + 2] | (1U << 29)))
 						return false;
 				} else if (op == 0x7a00 && cl >= 2 && !pcDone) { // PIPE_CONTROL
 					uint32_t d0 = batch[k], d1 = batch[k + 1];
@@ -1101,7 +881,7 @@ namespace {
 					if (!dynamicBase || !vfPpgttRead(root, dynamicBase + iddStart + (batch[k + 1] & 0x3F) * 32, idd, 8))
 						return refuse("media interface descriptor unreadable", k);
 					kernels++;
-					if (!kernelOk(idd[0], k, true))
+					if (!kernelOk(idd[0], k))
 						return false;
 				} else if (op == 0x7105) {
 					uint32_t idd[8] {};
@@ -1129,7 +909,7 @@ namespace {
 						}
 					}
 					if (surfaceBase) {
-						// A8_UNORM compute bindings (EXPERIMENT exp&128: bind as R8_UNORM).
+						// A8_UNORM compute bindings: logged (Gen12 samples them differently).
 						static uint32_t a8Logs = 0;
 						uint32_t bt[16] {};
 						if (vfPpgttRead(root, surfaceBase + (idd[4] & 0xFFE0), bt, 16))
@@ -1142,10 +922,6 @@ namespace {
 									char self[24] {};
 									proc_selfname(self, sizeof(self));
 									SYSLOG("ngreen", "ICLA8: %s compute ksp %x binds A8 at bt[%u]", self, idd[0], e);
-								}
-								if ((exp & 128) || checkKernelArgument("-ngicla8")) {
-									ss0 = (ss0 & ~(0x1FFU << 18)) | (0x140U << 18);
-									vfPpgttWrite(root, surfaceBase + (bt[e] & ~0x3FU), &ss0, 1);
 								}
 							}
 					}
@@ -1181,18 +957,18 @@ namespace {
 									       ss[1], ss[2], ss[3], ss[4], ss[5], ss[6], ss[7], ss[8], ss[9], ss[10], ss[11]);
 							}
 					}
-					if (!kernelOk(idd[0], k, true))
+					if (!kernelOk(idd[0], k))
 						return false;
 				} else if (op == 0x7810 || op == 0x781D || op == 0x7811) { // VS, DS, GS
 					if (batch[k + 7] & 1) {
 						shaders++;
-						if (!kernelOk(ksp(k + 1), k, false))
+						if (!kernelOk(ksp(k + 1), k))
 							return false;
 					}
 				} else if (op == 0x781B) { // HS
 					if (batch[k + 2] >> 31) {
 						shaders++;
-						if (!kernelOk(ksp(k + 3), k, false))
+						if (!kernelOk(ksp(k + 3), k))
 							return false;
 					}
 				} else if (op == 0x7820) { // PS
@@ -1204,8 +980,8 @@ namespace {
 						shaders++;
 						const bool lone = !(modes & (modes - 1));
 						const bool use0 = lone || (modes & 1), use1 = !lone && (modes & 4), use2 = !lone && (modes & 2);
-						if ((use0 && !kernelOk(ksp(k + 1), k, false)) || (use1 && !kernelOk(ksp(k + 8), k, false)) ||
-						    (use2 && !kernelOk(ksp(k + 10), k, false))) {
+						if ((use0 && !kernelOk(ksp(k + 1), k)) || (use1 && !kernelOk(ksp(k + 8), k)) ||
+						    (use2 && !kernelOk(ksp(k + 10), k))) {
 							static uint32_t logs = 0;
 							if (logs++ < 8)
 								SYSLOG("ngreen", "ICLRUN: PS %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x ib=%llx",
@@ -1256,14 +1032,6 @@ namespace {
 		}
 
 		bool apply() {
-			for (uint32_t t = 0; t < todoCount; t++) {
-				const auto *e = todo[t];
-				static uint32_t image[4096];
-				memset(image, 0, e->g11Len);
-				memcpy(image, e->g12, e->g12Len);
-				if (!vfPpgttWrite(root, todoVa[t], image, (e->g11Len + 3) / 4))
-					return false;
-			}
 			// Edits are single dwords or short runs in batch order: write them
 			// all, flush each touched cache line once, one fence at the end
 			// (a clflush + mfence per edit cost ~25 us per WindowServer batch).
@@ -1329,12 +1097,6 @@ static bool iclPatchBatch(uint32_t id, uint64_t root, uint64_t bb, const uint32_
 		const char *want = gIclDumpProc[0] == '@' ? gIclDumpProc + 1 : gIclDumpProc;
 		p.dumpState = !strncmp(self, want, sizeof(self) - 1);
 	}
-	if (gIclExp) {
-		char self[32] {};
-		proc_selfname(self, sizeof(self));
-		if (!gIclExpProc[0] || !strncmp(self, gIclExpProc, sizeof(self) - 1))
-			p.exp = gIclExp;
-	}
 	// STATE_BASE_ADDRESS lives in the hardware context, so a batch may use the
 	// bases an earlier batch of the same context programmed. Kept per context
 	// (a shared id-hashed table let one context evict another's instruction
@@ -1345,8 +1107,6 @@ static bool iclPatchBatch(uint32_t id, uint64_t root, uint64_t bb, const uint32_
 		p.surfaceBase = ctx->iclBases[1];
 		p.dynamicBase = ctx->iclBases[2];
 		p.instructionBase = ctx->iclBases[3];
-		p.displayRt = ctx->iclDisplayRt;
-		p.tiledRt = ctx->iclTiledRt;
 	}
 	const bool raw = p.dumpState && gIclRawDump > 0 && OSDecrementAtomic(&gIclRawDump) > 0;
 	auto rawDump = [&](const char *tag, const uint32_t *words) {
@@ -1382,13 +1142,11 @@ static bool iclPatchBatch(uint32_t id, uint64_t root, uint64_t bb, const uint32_
 		ctx->iclBases[1] = p.surfaceBase;
 		ctx->iclBases[2] = p.dynamicBase;
 		ctx->iclBases[3] = p.instructionBase;
-		ctx->iclDisplayRt = p.displayRt;
-		ctx->iclTiledRt = p.tiledRt;
 	}
 	static uint32_t runs = 0;
 	if (runs++ < 32)
-		SYSLOG("ngreen", "ICLRUN: ctx=%u batch %llx runs: %u kernels, %u shaders, %u table rewrites, %u commands nooped", id,
-		       static_cast<unsigned long long>(bb), p.kernels, p.shaders, p.todoCount, p.noops);
+		SYSLOG("ngreen", "ICLRUN: ctx=%u batch %llx runs: %u kernels, %u shaders, %u commands nooped", id,
+		       static_cast<unsigned long long>(bb), p.kernels, p.shaders, p.noops);
 	return true;
 }
 
@@ -1433,7 +1191,6 @@ void vfIclDryRun(uint32_t id, uint64_t root, volatile uint32_t *ring, uint32_t r
 	static uint32_t dumped = 0, dropped = 0;
 	static constexpr uint32_t kBatchWords = 65536; // 256 KiB
 	static uint32_t batch[kBatchWords];
-	const bool patch = ngIclArg("-ngiclpatch");
 	static uint32_t ringDumps = 0;
 	if (ringDumps < 6) {
 		ringDumps++;
@@ -1446,7 +1203,7 @@ void vfIclDryRun(uint32_t id, uint64_t root, volatile uint32_t *ring, uint32_t r
 	}
 	for (uint32_t i = from / 4 % words, end = to / 4 % words, guard = 0; i != end && guard < 1024; i = (i + 1) & (words - 1), guard++) {
 		auto r = [&](uint32_t k) -> volatile uint32_t & { return ring[(i + k) & (words - 1)]; };
-		if (renderEngine && patch && ring[i] == 0x7a000004) {
+		if (renderEngine && ring[i] == 0x7a000004) {
 			// The ring's own PIPE_CONTROLs (end of a submission) need the Gen12
 			// tile cache / HDC flushes as well, or a copy engine job of the same
 			// command buffer reads render targets before they reach memory.
@@ -1467,7 +1224,7 @@ void vfIclDryRun(uint32_t id, uint64_t root, volatile uint32_t *ring, uint32_t r
 		// BB_END or chain, checked and patched.
 		uint64_t seg = bb;
 		bool good = false;
-		for (uint32_t segments = 0; patch && segments < 32; segments++) {
+		for (uint32_t segments = 0; segments < 32; segments++) {
 			uint32_t have = 0, len = 0;
 			bool ended = false, unknown = false;
 			uint64_t next = 0;
@@ -1506,23 +1263,11 @@ void vfIclDryRun(uint32_t id, uint64_t root, volatile uint32_t *ring, uint32_t r
 			if (gIclDumpProc[0])
 				proc_selfname(self, sizeof(self));
 			bool wanted = gIclDumpProc[0] && !strncmp(self, gIclDumpProc, sizeof(self));
-			if (wanted)
-				gIclDumpRoot = root;
-			if (wanted && gIclDumpBoot) {
-				if (gIclDumpBoot == 1)
-					gIclDumpProc[0] = 0;
-				gIclDumpBoot--;
-			}
-			// The first batches' contents only with -ngicldump: the serial
-			// console writes synchronously (~1 ms a line) inside the submission.
-			static int bootDump = -1;
-			if (bootDump < 0)
-				bootDump = checkKernelArgument("-ngicldump");
 			if ((dumped < 24 && seg == bb) || wanted) {
 				dumped++;
 				SYSLOG("ngreen", "ICLDRY: ctx=%u batch %llx dwords=%u ended=%u%s", id, static_cast<unsigned long long>(seg), len,
 				       ended, unknown ? " (unknown command)" : next ? " (chained)" : "");
-				for (uint32_t k = 0; (bootDump || wanted) && k < len; k += 8)
+				for (uint32_t k = 0; wanted && k < len; k += 8)
 					SYSLOG("ngreen", "ICLDRY: %llx+%04x: %08x %08x %08x %08x %08x %08x %08x %08x",
 					       static_cast<unsigned long long>(seg), k * 4, batch[k], batch[k + 1], batch[k + 2], batch[k + 3],
 					       batch[k + 4], batch[k + 5], batch[k + 6], batch[k + 7]);
