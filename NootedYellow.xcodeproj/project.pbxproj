@@ -455,7 +455,7 @@
 				MODULE_NAME = dev.umeow0716.NootedYellow;
 				MODULE_START = "$(PRODUCT_NAME)_kern_start";
 				MODULE_STOP = "$(PRODUCT_NAME)_kern_stop";
-				MODULE_VERSION = 1.0.0;
+				MODULE_VERSION = 0.1.0;
 				OTHER_CFLAGS = (
 					"-mmmx",
 					"-msse",
@@ -510,7 +510,7 @@
 				MODULE_NAME = dev.umeow0716.NootedYellow;
 				MODULE_START = "$(PRODUCT_NAME)_kern_start";
 				MODULE_STOP = "$(PRODUCT_NAME)_kern_stop";
-				MODULE_VERSION = 1.0.0;
+				MODULE_VERSION = 0.1.0;
 				OTHER_CFLAGS = (
 					"-mmmx",
 					"-msse",
@@ -624,7 +624,7 @@
 				MODULE_NAME = dev.umeow0716.NootedYellow;
 				MODULE_START = "$(PRODUCT_NAME)_kern_start";
 				MODULE_STOP = "$(PRODUCT_NAME)_kern_stop";
-				MODULE_VERSION = 1.0.0;
+				MODULE_VERSION = 0.1.0;
 				OTHER_CFLAGS = (
 					"-mmmx",
 					"-msse",
