@@ -5,13 +5,13 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>English</string>
 	<key>CFBundleExecutable</key>
-	<string>NootedGreenICLMTLDriver</string>
+	<string>NootedYellowICLMTLDriver</string>
 	<key>CFBundleIdentifier</key>
-	<string>com.ngreen.NootedGreenICLMTLDriver</string>
+	<string>dev.umeow0716.NootedYellowICLMTLDriver</string>
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
-	<string>NootedGreenICLMTLDriver</string>
+	<string>NootedYellowICLMTLDriver</string>
 	<key>CFBundlePackageType</key>
 	<string>BNDL</string>
 	<key>CFBundleShortVersionString</key>

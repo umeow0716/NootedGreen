@@ -1,25 +1,34 @@
 #!/bin/bash
-# Build on the guest: libiga.a (~/iga-build) + translator + front bundle.
-#   usage (host): build.sh            -> builds and installs /Library/GPUBundles/NootedGreenICLMTLDriver.bundle
+# Build the ICL Metal and OpenGL front bundles on macOS (Command Line Tools)
+# and install them to /Library/GPUBundles (asks for the admin password).
+#   IGA_API=<igc>/visa/iga/IGALibrary/api IGA_LIB=<libiga.a> ./build.sh [--no-install]
+# libiga.a: build Intel's IGA library from intel-graphics-compiler, for
+# example with Makefile.iga in this directory.
 set -e
 cd "$(dirname "$0")"
-G=${NG_GUEST:-umeow@192.168.122.68}
-ssh -o BatchMode=yes $G 'mkdir -p ~/ngmtl'
-scp -q ng_g11to12.cpp ng_g11to12.hpp ngmtl.mm ngl.mm ngxlate.cpp Info.plist Info-gl.plist $G:ngmtl/
-ssh -o BatchMode=yes $G 'set -e; cd ~/ngmtl
-API=/Users/umeow/iga-src/visa/iga/IGALibrary/api
-clang++ -std=c++17 -O2 -I$API -c ng_g11to12.cpp -o ng_g11to12.o
-clang++ -std=c++17 -O2 ngxlate.cpp ng_g11to12.o ~/iga-build/libiga.a -o ngxlate
-clang++ -std=c++17 -O2 -fobjc-arc -bundle -I$API ngmtl.mm ng_g11to12.o ~/iga-build/libiga.a -framework Foundation -o NootedGreenICLMTLDriver
-rm -rf NootedGreenICLMTLDriver.bundle; mkdir -p NootedGreenICLMTLDriver.bundle/Contents/MacOS
-cp Info.plist NootedGreenICLMTLDriver.bundle/Contents/; cp NootedGreenICLMTLDriver NootedGreenICLMTLDriver.bundle/Contents/MacOS/
-codesign -f -s - NootedGreenICLMTLDriver.bundle
-echo 0000 | sudo -S -p "" rm -rf /Library/GPUBundles/NootedGreenICLMTLDriver.bundle
-echo 0000 | sudo -S -p "" cp -R NootedGreenICLMTLDriver.bundle /Library/GPUBundles/
-clang++ -std=c++17 -O2 -bundle -I$API ngl.mm ng_g11to12.o ~/iga-build/libiga.a -o NootedGreenICLGLDriver
-rm -rf NootedGreenICLGLDriver.bundle; mkdir -p NootedGreenICLGLDriver.bundle/Contents/MacOS
-cp Info-gl.plist NootedGreenICLGLDriver.bundle/Contents/Info.plist; cp NootedGreenICLGLDriver NootedGreenICLGLDriver.bundle/Contents/MacOS/
-codesign -f -s - NootedGreenICLGLDriver.bundle
-echo 0000 | sudo -S -p "" rm -rf /Library/GPUBundles/NootedGreenICLGLDriver.bundle
-echo 0000 | sudo -S -p "" cp -R NootedGreenICLGLDriver.bundle /Library/GPUBundles/
-echo installed'
+API=${IGA_API:?set IGA_API to IGALibrary/api of intel-graphics-compiler}
+LIB=${IGA_LIB:?set IGA_LIB to the libiga.a static library}
+OUT=build
+mkdir -p $OUT
+
+clang++ -std=c++17 -O2 -I"$API" -c ny_g11to12.cpp -o $OUT/ny_g11to12.o
+clang++ -std=c++17 -O2 nyxlate.cpp $OUT/ny_g11to12.o "$LIB" -o $OUT/nyxlate
+
+bundle() { # name info.plist sources...
+	local name=$1 info=$2; shift 2
+	clang++ -std=c++17 -O2 -bundle -I"$API" "$@" $OUT/ny_g11to12.o "$LIB" -o $OUT/$name
+	rm -rf $OUT/$name.bundle
+	mkdir -p $OUT/$name.bundle/Contents/MacOS
+	cp $info $OUT/$name.bundle/Contents/Info.plist
+	cp $OUT/$name $OUT/$name.bundle/Contents/MacOS/
+	codesign -f -s - $OUT/$name.bundle
+}
+bundle NootedYellowICLMTLDriver Info.plist -fobjc-arc nymtl.mm -framework Foundation
+bundle NootedYellowICLGLDriver Info-gl.plist nygl.mm
+
+[ "${1:-}" = --no-install ] && exit 0
+for b in NootedYellowICLMTLDriver NootedYellowICLGLDriver; do
+	sudo rm -rf /Library/GPUBundles/$b.bundle
+	sudo cp -R $OUT/$b.bundle /Library/GPUBundles/
+done
+echo installed

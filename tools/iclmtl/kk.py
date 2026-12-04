@@ -2,11 +2,11 @@
 # Translate the ICL kext's embedded IGBlit3D/IGResolve3D kernels (Gen11) to Gen12.
 # A symbol may hold several programs at 64-byte aligned offsets (separated by
 # zero padding); each must keep its offset and fit before the next one.
-#   kk.py <icl.kext.bin> <llvm-nm -n output> <out.inc>   (needs ./ngxlate: hostbuild.sh)
+#   kk.py <icl.kext.bin> <llvm-nm -n output> <out.inc>   (needs ./nyxlate: hostbuild.sh)
 import subprocess, os, sys
 if len(sys.argv) != 4: sys.exit(__doc__ or 'usage: kk.py icl.kext.bin icl.nm out.inc')
 kext, nmfile, outinc = (os.path.abspath(a) for a in sys.argv[1:])
-xl = os.path.dirname(os.path.abspath(__file__)) + '/ngxlate'
+xl = os.path.dirname(os.path.abspath(__file__)) + '/nyxlate'
 os.makedirs('/tmp/kk', exist_ok=True)
 os.chdir('/tmp/kk')
 syms = []
@@ -40,7 +40,7 @@ for i, (a, n) in enumerate(syms):
         tag = f'{nm}.{k}'
         g12, err = xlate(blob[lo:hi], tag, dict(os.environ))
         if g12 is not None and len(g12) > hi - lo:
-            g12, err = xlate(blob[lo:hi], tag, dict(os.environ, NGX_DROPDBG0='1'))
+            g12, err = xlate(blob[lo:hi], tag, dict(os.environ, NYX_DROPDBG0='1'))
         if g12 is None or len(g12) > hi - lo:
             print('BAD', nm, k, hi - lo, len(g12) if g12 else err[:120]); ok = False; break
         image[lo:lo + len(g12)] = g12

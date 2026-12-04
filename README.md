@@ -1,4 +1,4 @@
-# NootedGreen
+# NootedYellow
 
 Lilu plugin that runs Apple's graphics drivers on an Intel Xe-LP SR-IOV
 virtual function inside a macOS Tahoe virtual machine. The default stack is
@@ -14,7 +14,7 @@ GPUs may work but have not been tried.
 
 Working on macOS Tahoe 26.7 (`25G229`), 26.7.2 (`25G332`) and 26.7.3 (`25G342`):
 
-- Metal 3 with the ICL stack (`-ngicl`): WindowServer compositing, Metal apps,
+- Metal 3 with the ICL stack (`-nyicl`): WindowServer compositing, Metal apps,
   mesh shaders, ray tracing, indirect dispatch, argument buffers tier 2.
   Gen11 kernels and commands are translated to Gen12 at compile and submit
   time. The TGL stack provides Metal 2 only.
@@ -52,7 +52,7 @@ Known issues:
 - [Lilu](https://github.com/acidanthera/Lilu) 1.7.2 or newer
 - ICL stack: nothing beyond macOS itself for Metal and OpenGL (the ICL kext and
   bundles ship with Tahoe). Video needs the Tiger Lake VA driver binary below,
-  which `tools/ngva` patches.
+  which `tools/nyva` patches.
 - TGL stack (experimental): Tiger Lake kexts and user-space bundles from an
   older macOS release, installed in `/Library/Extensions` (not included):
   `AppleIntelTGLGraphics.kext`, `AppleIntelTGLGraphicsMTLDriver.bundle`,
@@ -65,12 +65,12 @@ Known issues:
 User-space pieces built from this repo:
 
 - `tools/iclmtl`: Metal and OpenGL front bundles for the ICL stack
-  (`NootedGreenICLMTLDriver`, `NootedGreenICLGLDriver` in `/Library/GPUBundles`;
+  (`NootedYellowICLMTLDriver`, `NootedYellowICLGLDriver` in `/Library/GPUBundles`;
   `build.sh` on the guest).
-- `NGShim` (TGL stack): replaces `impostor.dylib` in the TGL Metal driver bundle
-  (`NGShim/install.sh`).
-- `tools/ngva`: VideoToolbox front end plus patched TGL VA driver, installed as
-  `/Library/GPUBundles/NootedGreenTGLMediaAdapter.bundle` (`tools/ngva/install.sh [donor VA driver binary]`).
+- `NYShim` (TGL stack): replaces `impostor.dylib` in the TGL Metal driver bundle
+  (`NYShim/install.sh`).
+- `tools/nyva`: VideoToolbox front end plus patched TGL VA driver, installed as
+  `/Library/GPUBundles/NootedYellowTGLMediaAdapter.bundle` (`tools/nyva/install.sh [donor VA driver binary]`).
 
 ## Updating macOS
 
@@ -84,36 +84,36 @@ collection without it) and rebuild the collection with `kmutil create`.
 ICL stack (default):
 
 ```
--ngicl ngreenSched=4 -ngreenmediaadapter
+-nyicl nysched=4 -nymediaadapter
 ```
 
 TGL stack (experimental, Metal 2):
 
 ```
--ngreentglgfx ngreenSched=4 -ngreenmediaadapter -ngtglearly
+-nytglgfx nysched=4 -nymediaadapter -nytglearly
 ```
 
 | Arg | Purpose |
 |---|---|
-| `-ngicl` | Drive Tahoe's ICL accelerator (Metal 3) with the Gen11->Gen12 translation, the Metal/GL front bundles and video. |
-| `-ngiclnomedia` | ICL stack: no video engines (VideoToolbox falls back to software). |
-| `-ngreentglgfx` | Load the TGL accelerator kext without the framebuffer (the VF has no display engine). |
-| `ngreenSched=N` | Scheduler type. A VF always uses `4`. |
-| `-ngreenmediaadapter` | Point VideoToolbox at `NootedGreenTGLMediaAdapter.bundle`. Also enables HEVC decode/encode and VP9 decode. |
-| `-ngnohevc`, `-ngnohevcenc`, `-ngnovp9` | Turn off HEVC decode, HEVC encode or VP9 decode. |
-| `-ngtglearly` | Load the TGL kext early in boot. |
-| `-ngvadump` | Log the first few video decode batches. |
-| `-NGreenDebug` | Debug logging. |
-| `-ngreentglfb`, `-ngreentglwithgfx` | Physical GPU only: load the TGL framebuffer as well. A VF refuses these. |
+| `-nyicl` | Drive Tahoe's ICL accelerator (Metal 3) with the Gen11->Gen12 translation, the Metal/GL front bundles and video. |
+| `-nyiclnomedia` | ICL stack: no video engines (VideoToolbox falls back to software). |
+| `-nytglgfx` | Load the TGL accelerator kext without the framebuffer (the VF has no display engine). |
+| `nysched=N` | Scheduler type. A VF always uses `4`. |
+| `-nymediaadapter` | Point VideoToolbox at `NootedYellowTGLMediaAdapter.bundle`. Also enables HEVC decode/encode and VP9 decode. |
+| `-nynohevc`, `-nynohevcenc`, `-nynovp9` | Turn off HEVC decode, HEVC encode or VP9 decode. |
+| `-nytglearly` | Load the TGL kext early in boot. |
+| `-nyvadump` | Log the first few video decode batches. |
+| `-nydbg` | Debug logging. |
+| `-nytglfb`, `-nytglwithgfx` | Physical GPU only: load the TGL framebuffer as well. A VF refuses these. |
 
 ## Building
 
 Run `tools/fetch-deps.sh` once to download Lilu and MacKernelSDK, then build the
-**NootedGreen** scheme of `NootedGreen.xcodeproj` with Xcode.
+**NootedYellow** scheme of `NootedYellow.xcodeproj` with Xcode.
 
 ## Authors
 
-- **Stefano Giammori** ([@sgiammori](https://github.com/sgiammori)) — original NootedGreen
+- **Stefano Giammori** ([@sgiammori](https://github.com/sgiammori)) — original NootedGreen, which NootedYellow is forked from
 - **umeow0716** ([@umeow0716](https://github.com/umeow0716)) — SR-IOV VF and macOS Tahoe support
 
 ## Thanks to
