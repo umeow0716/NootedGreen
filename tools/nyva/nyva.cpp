@@ -243,6 +243,42 @@ void scaleSurface(IOSurfaceRef from, const Rect &a, IOSurfaceRef to, const Rect 
 	IOSurfaceUnlock(from, kIOSurfaceLockReadOnly, nullptr);
 }
 
+// Runs a decode call with its scaler jobs as same-surface no-ops, then scales
+// on the CPU (scales: one per job).
+int decodeScaled(Decode original, void *self, void *raw, void *out, ScaleWork *scales) {
+	auto *frames = static_cast<Frames *>(raw);
+	const uint32_t count = frames && frames->frame ? frames->count : 0;
+	for (uint32_t i = 0; i < count; i++) {
+		auto *job = frames->frame[i];
+		auto *scale = at<uint32_t>(job, 0) == 2 && at<uint64_t>(job, 8) == 0x800 ? at<ScaleJob *>(job, 0x20) : nullptr;
+		scales[i] = {};
+		if (!scale || !scale->source || !scale->target || !biplanar420(scale->source) || !biplanar420(scale->target)) continue;
+		scales[i] = {scale, scale->target, scale->to};
+		scale->target = scale->source;
+		scale->to = scale->from;
+	}
+	const int result = original(self, raw, out);
+	for (uint32_t i = 0; i < count; i++) {
+		auto &w = scales[i];
+		if (!w.job) continue;
+		w.job->target = w.target;
+		w.job->to = w.to;
+		if (!result) scaleSurface(w.job->source, w.job->from, w.target, w.to);
+		else syslog(LOG_ERR, "nyva: scaler no-op failed %d (%gx%g -> %gx%g)", result, w.job->from.width, w.job->from.height,
+		            w.to.width, w.to.height);
+	}
+	return result;
+}
+
+// ICL main: the decode entry (table +0x58) with the CPU scaler.
+Decode iclDecodeOriginal;
+int iclDecode(void *self, void *raw, void *out) {
+	auto *frames = static_cast<Frames *>(raw);
+	const uint32_t count = frames && frames->frame ? frames->count : 0;
+	ScaleWork scales[count ? count : 1];
+	return decodeScaled(iclDecodeOriginal, self, raw, out, scales);
+}
+
 int decode(void *self, void *raw, void *out) {
 	auto *frames = static_cast<Frames *>(raw);
 	const uint32_t count = frames && frames->frame ? frames->count : 0;
@@ -264,25 +300,7 @@ int decode(void *self, void *raw, void *out) {
 		if (encodeFrame[i]) picture = encodeFrame[i];
 	}
 	ScaleWork scales[count ? count : 1];
-	for (uint32_t i = 0; i < count; i++) {
-		auto *job = frames->frame[i];
-		auto *scale = at<uint32_t>(job, 0) == 2 && at<uint64_t>(job, 8) == 0x800 ? at<ScaleJob *>(job, 0x20) : nullptr;
-		scales[i] = {};
-		if (!scale || !scale->source || !scale->target || !biplanar420(scale->source) || !biplanar420(scale->target)) continue;
-		scales[i] = {scale, scale->target, scale->to};
-		scale->target = scale->source;
-		scale->to = scale->from;
-	}
-	int result = driverDecode(self, raw, out);
-	for (uint32_t i = 0; i < count; i++) {
-		auto &w = scales[i];
-		if (!w.job) continue;
-		w.job->target = w.target;
-		w.job->to = w.to;
-		if (!result) scaleSurface(w.job->source, w.job->from, w.target, w.to);
-		else syslog(LOG_ERR, "nyva: scaler no-op failed %d (%gx%g -> %gx%g)", result, w.job->from.width, w.job->from.height,
-		            w.to.width, w.to.height);
-	}
+	const int result = decodeScaled(driverDecode, self, raw, out, scales);
 	static const bool trace = access("/tmp/nyva-trace", F_OK) == 0;
 	for (uint32_t i = 0; trace && i < count; i++) {
 		auto *job = frames->frame[i];
@@ -482,6 +500,16 @@ void logWords(const char *what, int n, const uint32_t *w, uint32_t count) {
 		       i + 6 < count ? w[i + 6] : 0, i + 7 < count ? w[i + 7] : 0);
 }
 
+void saveWords(const char *what, int n, const uint32_t *words, uint32_t count) {
+	char path[640] {};
+	confstr(_CS_DARWIN_USER_TEMP_DIR, path, sizeof(path));
+	snprintf(path + strlen(path), sizeof(path) - strlen(path), "nyva-%s-%02d.bin", what, n);
+	if (FILE *f = fopen(path, "wb")) {
+		fwrite(words, 4, count, f);
+		fclose(f);
+	}
+}
+
 long submitDecode(void *os, void *cmd, void *a2, void *a3, void *a4, void *a5) {
 	Submission sub {};
 	if (!userVdenc || !findSubmission(os, cmd, sub)) return driverSubmit(os, cmd, a2, a3, a4, a5);
@@ -497,6 +525,13 @@ long submitDecode(void *os, void *cmd, void *a2, void *a3, void *a4, void *a5) {
 	if (words && std::find_if(batch, batchEnd, [](uint32_t w) { return (w & 0xffff0000) == 0x73800000 || (w & 0xffff0000) == 0x75800000; }) != batchEnd) {
 		static const bool hevcDump = access("/Users/Shared/nyva-hevc-dump", F_OK) == 0;
 		static int dumps, logs;
+		static const bool save = access("/Users/Shared/nyva-hcp-save", F_OK) == 0;
+		static int saved;
+		if (save && saved < 6) {
+			saved++;
+			saveWords("tglbatch", saved, batch, words);
+			if (record) saveWords("tglrecord", saved, record, length);
+		}
 		if (hevcDump && dumps++ < 2) {
 			logWords("hevc batch", dumps, batch, words);
 			if (record) logWords("hevc record", dumps, record, length);
@@ -576,7 +611,8 @@ long hcpSurface(void *self, uint8_t *buffer, uint8_t *params) {
 	const uint32_t command[5] = {0x73810003, 0, 0, 0xffff, 0}; // DW3: default alpha, as media-driver
 	const int added = reinterpret_cast<AddCommand>(driverBase + 0x41300)(buffer, command, sizeof(command));
 	static int logs;
-	if (logs++ < 2) syslog(LOG_NOTICE, "nyva: HEVC surface state %u written at dword %u (%d)", params ? params[0x12] & 0xf : 0,
+	if (logs++ < 2) syslog(LOG_NOTICE, "nyva: HEVC surface state %u (mode %u) written at dword %u (%d)", params ? params[0x12] & 0xf : 0,
+	                       params ? at<uint32_t>(params, 0) : 0,
 	                       at<uint32_t>(buffer, 0x158) / 4 - 5, added);
 	return added;
 }
@@ -715,6 +751,7 @@ Any tglFn[16], iclFn[16];
 // the kext's marker), MI stores get the GGTT bit, PIPE_BUF_ADDR loses the
 // Gen11 attribute bit 10 and takes the Gen12 deblocking row-store offset.
 // Returns whether the batch is safe to run.
+bool iclMain();
 bool iclToGen12(const Submission &sub) {
 	auto *b = const_cast<uint32_t *>(sub.batch);
 	const uint32_t n = sub.words;
@@ -746,7 +783,8 @@ bool iclToGen12(const Submission &sub) {
 			if (h == 0x73b0000a && i + 1 < n) width = (b[i + 1] & 0x3fff) + 1;
 			// The bitstream within the pool's buffer (the twin's pool entry wraps
 			// the TGL pool's client memory, which AppleGVA fills).
-			if (h == 0x73a00001 && i + 2 < n && vp9Session && static_cast<uint64_t>(b[i + 1]) + b[i + 2] <= at<uint32_t>(vp9Session->pool, 8))
+			if (h == 0x73a00001 && i + 2 < n &&
+			    (iclMain() || (vp9Session && static_cast<uint64_t>(b[i + 1]) + b[i + 2] <= at<uint32_t>(vp9Session->pool, 8))))
 				bitstream = true;
 			if (h == 0x73820077 && i + 121 <= n) {
 				// Memory attributes (MOCS) as the TGL VA driver sets them for its
@@ -769,6 +807,197 @@ bool iclToGen12(const Submission &sub) {
 		i += length;
 	}
 	return pipeMode && control && surface && pba && bitstream && width && width <= 4096;
+}
+
+// The ICL VA driver as the only driver (/Users/Shared/nyva-iclmain while it is
+// brought up): every session runs on it, no TGL driver.
+bool iclMain() {
+	static const bool main = access("/Users/Shared/nyva-iclmain", F_OK) == 0;
+	return main;
+}
+
+// The ICL (Gen11) H.264 decode batch on Gen12 (MFX): the prologue and MI stores
+// as for VP9; MFX_PIPE_BUF_ADDR_STATE loses the Gen11 attribute bit 10, its
+// pictures take MOCS 0x1a and the internal row stores (intra, deblocking)
+// their Gen12 offsets; BSP_BUF_BASE_ADDR's (bitstream row store) likewise.
+// MFX_SURFACE_STATE DW5 (Cr offset) is DW4 on 4:2:0, relocated like it.
+void avcDecodeToGen12(const Submission &sub) {
+	static int logs;
+	auto *b = const_cast<uint32_t *>(sub.batch);
+	const uint32_t n = sub.words;
+	const char *reason = nullptr;
+	uint32_t *status = nullptr;
+	if (n < 16 || b[0] != 0x13000082 || b[4] || b[5] != 0x10000002 || !sub.record) reason = "prologue";
+	for (uint32_t i = 3; !reason && i + 5 <= sub.length && sub.record[i] & 1; i += 5)
+		if ((sub.record[i] >> 5 & 0xfffff) == 6) status = &sub.record[i];
+	if (!reason && !status) reason = "status";
+	bool pipeMode = false, pba = false, bsp = false, surface = false;
+	uint32_t surfaceAt = 0;
+	for (uint32_t i = 10; !reason && i < n;) {
+		const uint32_t h = b[i];
+		uint32_t length = 1;
+		if (h >> 29 == 0) {
+			const uint32_t op = h >> 23 & 0x3f;
+			if (op == 0x0a) break;
+			if (op == 0x20 || op == 0x24) b[i] = h | 0x00400000;
+			if (op == 0x20) length = (h & 0x3ff) + 2;
+			else if (op == 0x24 || op == 0x31 || op == 0x1d) length = (h & 0xff) + 2;
+			else if (op == 0x26) length = (h & 0x3f) + 2;
+		} else if (h >> 29 == 3) {
+			length = h >> 16 == 0x6800 ? 1 : (h & 0xfff) + 2;
+			if (i + length > n) { reason = "truncated"; break; }
+			if (h == 0x70000003) {
+				b[i + 1] &= ~0x40000U; // extended stream-out without a buffer
+				pipeMode = true;
+			} else if (h == 0x70010004) {
+				surface = true;
+				surfaceAt = i;
+			} else if (h == 0x70020042) {
+				b[i + 6] &= ~0x400U;
+				if (b[i + 13] == 0x4000) b[i + 13] = 0x8000;
+				if (b[i + 16] == 0x6000) b[i + 16] = 0xc000;
+				b[i + 51] = 0x1a;
+				pba = true;
+			} else if (h == 0x70040008) {
+				if (b[i + 4] == 0x2000) b[i + 4] = 0x4000;
+				bsp = true;
+			}
+		} else {
+			reason = "command";
+		}
+		i += length;
+	}
+	if (!reason && !(pipeMode && pba && bsp && surface)) reason = "incomplete";
+	if (!reason) {
+		*status = (*status & ~(0xfffffu << 5)) | 3 << 5;
+		const uint32_t prologue[10] = {0x0e800000, 0x03000200, 0x10400002, b[6], b[7], b[8], 0, 0, 0, 0};
+		memcpy(b, prologue, sizeof(prologue));
+		// DW5 = DW4 (a second relocation entry for the Cb/Cr offset) when the
+		// driver leaves it 0.
+		uint32_t *cb = nullptr, k = 3;
+		bool cr = false;
+		for (; k + 5 <= sub.length && sub.record[k] & 1; k += 5) {
+			const uint32_t to = sub.record[k] >> 5 & 0xfffff;
+			if (to == surfaceAt + 4) cb = &sub.record[k];
+			if (to == surfaceAt + 5) cr = true;
+		}
+		if (!cr && !b[surfaceAt + 5]) {
+			if (!cb) {
+				b[surfaceAt + 5] = b[surfaceAt + 4];
+			} else if (k + 6 <= sub.length) {
+				memcpy(&sub.record[k], cb, 5 * 4);
+				sub.record[k] += 1 << 5;
+				sub.record[k + 5] = 0;
+			}
+		}
+		b[6] = 0x00404e47;
+	}
+	static const bool dump = access("/Users/Shared/nyva-avc-dump", F_OK) == 0;
+	if (dump && logs < 2) {
+		logWords("avc batch", logs, sub.batch, n);
+		if (sub.record) logWords("avc record", logs, sub.record, sub.length);
+	}
+	if (logs++ < 4)
+		syslog(LOG_NOTICE, "nyva: H.264 decode batch %u dwords: %s", n, reason ? reason : "converted, run");
+}
+
+// The ICL (Gen11) HEVC decode batch on Gen12 (HCP; PIC_STATE and SLICE_STATE
+// already extended as the driver writes them): the prologue and MI stores as
+// for VP9; HCP_PIPE_BUF_ADDR_STATE's memory attributes and internal row-store
+// cache offsets as the Gen12 driver programs them (mhw_vdbox_g12_X.h,
+// RowStoreCacheAddrHEVC, 64-byte units: 4:2:0/4:2:2 up to 4096 wide), including
+// the SAO row store, which Gen11 has no cache for and the driver leaves at
+// address 0.
+void hevcDecodeToGen12(const Submission &sub) {
+	static int logs;
+	auto *b = const_cast<uint32_t *>(sub.batch);
+	const uint32_t n = sub.words;
+	const char *reason = nullptr;
+	uint32_t *status = nullptr;
+	if (n < 16 || b[0] != 0x13000082 || b[4] || b[5] != 0x10000002 || !sub.record) reason = "prologue";
+	for (uint32_t i = 3; !reason && i + 5 <= sub.length && sub.record[i] & 1; i += 5)
+		if ((sub.record[i] >> 5 & 0xfffff) == 6) status = &sub.record[i];
+	if (!reason && !status) reason = "status";
+	uint32_t pba = 0, pic = 0, slices = 0, ctb = 0, width = 0, surfaceAt[2] = {}, surfaces = 0;
+	bool control = false, pipeMode = false, surface = false, reference = false, chroma = false;
+	for (uint32_t i = 10; !reason && i < n;) {
+		const uint32_t h = b[i];
+		uint32_t length = 1;
+		if (h >> 29 == 0) {
+			const uint32_t op = h >> 23 & 0x3f;
+			if (op == 0x0a) break;
+			if (op == 0x20 || op == 0x24) b[i] = h | 0x00400000;
+			if (op == 0x20) length = (h & 0x3ff) + 2;
+			else if (op == 0x24 || op == 0x31 || op == 0x1d) length = (h & 0xff) + 2;
+			else if (op == 0x26) length = (h & 0x3f) + 2;
+		} else if (h >> 29 == 3) {
+			length = h >> 16 == 0x6800 ? 1 : (h & 0xfff) + 2;
+			if (i + length > n) { reason = "truncated"; break; }
+			if (h == 0x738a0001) control = true;
+			else if (h == 0x73800005) pipeMode = true;
+			else if (h == 0x73810003) {
+				surfaceAt[surfaces < 2 ? surfaces++ : 1] = i;
+				b[i + 3] = 0xffff; // default alpha, as the Gen12 driver
+			}
+			else if (h == 0x73820077) pba = i;
+			else if (h == 0x7383001b) b[i + 3] = 0x1a;
+			else if (h == 0x73900027) {
+				pic = i;
+				width = ((b[i + 1] & 0x7ff) + 1) << ((b[i + 2] & 3) + 3);
+				ctb = 8U << (b[i + 2] >> 2 & 3);
+				chroma = (b[i + 2] >> 29) == 1 || (b[i + 2] >> 29) == 2; // ChromaSubsampling 4:2:0, 4:2:2
+			} else if (h == 0x73940009) {
+				reason = "slice state not extended";
+			} else if (h == 0x7394000b) {
+				slices++;
+			} else if (h == 0x73900024) {
+				reason = "picture state not extended";
+			}
+		} else {
+			reason = "command";
+		}
+		i += length;
+	}
+	for (uint32_t k = 3; !reason && surfaces == 2 && k + 5 <= sub.length && sub.record[k] & 1; k += 5) {
+		const uint32_t to = sub.record[k] >> 5 & 0xfffff, format = sub.record[k + 2] & 0xf8000000;
+		const bool planar = format == 0x20000000 || format == 0x68000000; // PLANAR_420_8, P010
+		if (to == surfaceAt[0] + 2) surface = planar;
+		if (to == surfaceAt[1] + 1) reference = (sub.record[k + 2] >> 28) == 5;
+	}
+	if (!reason && !(control && pipeMode && surface && reference && pba && pic && slices)) reason = "incomplete";
+	if (!reason && (!width || width > 4096 || !chroma)) reason = "picture size or format";
+	if (!reason) {
+		uint32_t *p = b + pba;
+		static const uint8_t attributes[] = {3, 6, 9, 12, 15, 18, 21, 24, 27, 30, 33, 36, 53, 56, 59, 62, 65, 82, 85, 88, 91, 94, 97, 100, 103,
+			106, 109, 112, 115, 118};
+		for (const uint32_t j : attributes) {
+			uint32_t v = 0;
+			if (j == 3 || j == 18 || j == 21 || j == 53) v = 0x1a;
+			else if (j == 9 || j == 12) v = 0xe;
+			else if (j == 27 || j == 30 || j == 33 || j == 82) v = 0x12;
+			p[j] = v;
+		}
+		const bool large = ctb >= 32;
+		p[4] = 256 * 64, p[5] = 0, p[6] = 0x1000;                      // deblocking line
+		p[13] = 0, p[14] = 0, p[15] = 0x1000;                          // metadata line
+		p[22] = 1280 * 64, p[23] = 0, p[24] = 0x1000;                  // SAO line
+		p[95] = (large ? 1792 : 2048) * 64, p[96] = 0, p[97] = 0x1000; // SAO row store
+		*status = (*status & ~(0xfffffu << 5)) | 3 << 5;
+		const uint32_t prologue[10] = {0x0e800000, 0x03000100, 0x10400002, b[6], b[7], b[8], 0, 0, 0, 0};
+		memcpy(b, prologue, sizeof(prologue));
+		// Dry run (/Users/Shared/nyva-hevc-dry): converted and saved, but left
+		// unmarked, so the kext ends it at its first dword.
+		static const bool dry = access("/Users/Shared/nyva-hevc-dry", F_OK) == 0;
+		static int saved;
+		if (dry && saved < 6) {
+			saved++;
+			saveWords("hevcdry", saved, sub.batch, n);
+			saveWords("hevcdryrec", saved, sub.record, sub.length);
+		}
+		if (!dry) b[6] = 0x00404e47;
+	}
+	if (logs++ < 4)
+		syslog(LOG_NOTICE, "nyva: HEVC decode batch %u dwords, %u slices, %u wide: %s", n, slices, width, reason ? reason : "converted, run");
 }
 
 bool hevcEncoderClient();
@@ -795,15 +1024,6 @@ void *encLock(void *os, void *resource, void *flags) {
 }
 int encUnlock(void *os, void *resource) { return resource == standIn + standInResource ? 0 : iclUnlock(os, resource); }
 
-void saveWords(const char *what, int n, const uint32_t *words, uint32_t count) {
-	char path[640] {};
-	confstr(_CS_DARWIN_USER_TEMP_DIR, path, sizeof(path));
-	snprintf(path + strlen(path), sizeof(path) - strlen(path), "nyva-%s-%02d.bin", what, n);
-	if (FILE *f = fopen(path, "wb")) {
-		fwrite(words, 4, count, f);
-		fclose(f);
-	}
-}
 
 // HEVC encode batch -> Gen12 (hevcenc_gen12.hpp), rewritten in the command
 // buffer (MOS_COMMAND_BUFFER: base +0x148, write pointer +0x150, offset
@@ -862,7 +1082,16 @@ long iclSubmit(void *os, void *cmd, void *a2, void *a3, void *a4, void *a5) {
 	}
 	static const bool dump = access("/Users/Shared/nyva-vp9-dump", F_OK) == 0;
 	static int dumps, logs;
-	if (findSubmission(os, cmd, sub) && sub.words) {
+	if (findSubmission(os, cmd, sub) && sub.words && std::find(sub.batch, sub.batchEnd, 0x70000003U) != sub.batchEnd) {
+		avcDecodeToGen12(sub);
+		return iclSubmitOriginal(os, cmd, a2, a3, a4, a5);
+	}
+	if (iclMain() && sub.words && std::find(sub.batch, sub.batchEnd, 0x73800005U) != sub.batchEnd &&
+	    std::find(sub.batch, sub.batchEnd, 0x73b0000aU) == sub.batchEnd) {
+		hevcDecodeToGen12(sub);
+		return iclSubmitOriginal(os, cmd, a2, a3, a4, a5);
+	}
+	if (sub.words) {
 		const bool safe = iclToGen12(sub);
 		if (dump && sub.words > 16 && dumps++ < 3) {
 			logWords("vp9 batch", dumps, sub.batch, sub.words);
@@ -871,31 +1100,65 @@ long iclSubmit(void *os, void *cmd, void *a2, void *a3, void *a4, void *a5) {
 		// Unmarked HCP batches end at their first dword in the kext.
 		const bool mark = !dump && safe;
 		if (mark) const_cast<uint32_t *>(sub.batch)[6] = 0x00404e47;
-		if (logs++ < 4) syslog(LOG_NOTICE, "nyva: VP9 batch %u dwords, %s: %s", sub.words, safe ? "converted" : "not converted", mark ? "run" : "dropped");
+		if (logs++ < 4) {
+			syslog(LOG_NOTICE, "nyva: VP9 batch %u dwords, %s: %s", sub.words, safe ? "converted" : "not converted", mark ? "run" : "dropped");
+		}
+		static const bool save = access("/Users/Shared/nyva-hcp-save", F_OK) == 0;
+		static int saved;
+		if (save && sub.words > 16 && saved < 6) {
+			saved++;
+			saveWords("hcpbatch", saved, sub.batch, sub.words);
+			if (sub.record) saveWords("hcprecord", saved, sub.record, sub.length);
+		}
 	}
 	return iclSubmitOriginal(os, cmd, a2, a3, a4, a5);
 }
 
-// Append the Gen12 dword to the command the driver just wrote (DW0 length +1),
-// before the MFX_WAIT that may follow it.
-long appendGen12Dword(void *self, uint8_t *buffer, uint32_t header) {
-	if (!buffer) return 0;
-	auto *os = at<uint8_t *>(static_cast<uint8_t *>(self), 8);
-	if (os && at<Submit>(os, 0x2d0) != iclSubmit) {
+// The OS interface's submit (+0x2d0) is the driver's own Mos function.
+void hookSubmit(uint8_t *os) {
+	if (os && at<Submit>(os, 0x2d0) != iclSubmit && reinterpret_cast<uintptr_t>(at<Submit>(os, 0x2d0)) - iclBase < 0x232000) {
 		if (!iclSubmitOriginal) iclSubmitOriginal = at<Submit>(os, 0x2d0);
 		if (at<Submit>(os, 0x2d0) == iclSubmitOriginal) at<Submit>(os, 0x2d0) = iclSubmit;
 	}
+}
+
+// Append Gen12 dwords to the command the driver just wrote (DW0 length +n),
+// before the MFX_WAIT that may follow it.
+long appendGen12Words(void *self, uint8_t *buffer, uint32_t header, const uint32_t *words, uint32_t n) {
+	if (!buffer) return 0;
+	hookSubmit(at<uint8_t *>(static_cast<uint8_t *>(self), 8));
 	const uint32_t length = (header & 0xfff) + 2;
 	auto *end = at<uint32_t *>(buffer, 0x150);
 	const bool wait = end[-1] == 0x68000100;
 	uint32_t *command = end - wait - length;
-	if (command[0] != header) return 0;
-	const uint32_t trailer = wait ? 0x68000100 : 0;
-	const int result = iclAdd(buffer, &trailer, 4);
+	if (command[0] != header || n > 4) return 0;
+	const uint32_t tail[5] = {0, 0, 0, 0, 0};
+	const int result = iclAdd(buffer, tail, n * 4);
 	if (result) return result;
-	command[0] = header + 1;
-	command[length] = 0;
+	command[0] = header + n;
+	memcpy(command + length, words, n * 4);
+	if (wait) command[length + n] = 0x68000100;
 	return 0;
+}
+long appendGen12Dword(void *self, uint8_t *buffer, uint32_t header) {
+	const uint32_t zero = 0;
+	return appendGen12Words(self, buffer, header, &zero, 1);
+}
+// HEVC decode (ICL main): HCP_PIC_STATE gains DW38..40 (SCC and encoder
+// fields, 0), HCP_SLICE_STATE DW11 (the original slice start, the slice start
+// when no tile splits it) and DW12 (SCC, 0).
+HcpCommand iclDecodePic, iclDecodeSlice;
+long hcpDecodePicGen12(void *self, uint8_t *buffer, void *params) {
+	const long result = iclDecodePic(self, buffer, params);
+	const uint32_t extra[3] = {};
+	return result ? result : appendGen12Words(self, buffer, 0x73900024, extra, 3);
+}
+long hcpDecodeSliceGen12(void *self, uint8_t *buffer, void *params) {
+	uint32_t *slice = buffer ? at<uint32_t *>(buffer, 0x150) : nullptr;
+	const long result = iclDecodeSlice(self, buffer, params);
+	if (result || !slice || slice[0] != 0x73940009) return result;
+	const uint32_t extra[2] = {slice[1] & 0x03ff03ff, 0};
+	return appendGen12Words(self, buffer, 0x73940009, extra, 2);
 }
 // Gen12 wraps the HCP pipeline in VD_CONTROL_STATE: initialization before
 // PIPE_MODE_SELECT, memory implicit flush after the BSD object.
@@ -911,9 +1174,72 @@ long bsdFlush(long result, uint8_t *buffer) {
 }
 long hcpBsdGen12(void *self, uint8_t *buffer, void *params) { return bsdFlush(iclBsd(self, buffer, params), buffer); }
 long hcpVp9BsdGen12(void *self, uint8_t *buffer, void *params) { return bsdFlush(iclVp9Bsd(self, buffer, params), buffer); }
+// HEVC decode on Gen12 reads its references through HCP_SURFACE_STATE surface
+// ID 5 (HEVC reference pictures), which Gen11 does not have: the ICL driver
+// writes only the decoded picture's (ID 0), and the references came from an
+// unprogrammed state (vcs0 hang). Write ID 5 with the same parameters, as the
+// Gen12 driver does ("let ref always use the same state as decode").
+// MHW_VDBOX_SURFACE_PARAMS: Mode +0, ucSurfaceStateId +0x12.
+constexpr uint32_t modeHevcDecode = 8; // Apple's CODECHAL mode numbering (VP9 is 12)
 long hcpSurfaceGen12(void *self, uint8_t *buffer, void *params) {
-	const long result = iclSurface(self, buffer, params);
-	return result ? result : appendGen12Dword(self, buffer, 0x73810002);
+	auto *p = static_cast<uint8_t *>(params);
+	static int logs;
+	if (p && logs++ < 6) syslog(LOG_NOTICE, "nyva: ICL HCP surface mode %u id %u", at<uint32_t>(p, 0), p[0x12]);
+	long result = iclSurface(self, buffer, params);
+	if (!result) result = appendGen12Dword(self, buffer, 0x73810002);
+	if (result || !p || !iclMain() || hevcEncoderClient() || at<uint32_t>(p, 0) != modeHevcDecode || p[0x12]) return result;
+	p[0x12] = 5;
+	result = iclSurface(self, buffer, params);
+	if (!result) result = appendGen12Dword(self, buffer, 0x73810002);
+	p[0x12] = 0;
+	return result;
+}
+
+} // namespace
+
+// H.264 (MFX) sessions build no HCP command: every MhwVdboxMfxInterfaceG11
+// method (vtable 0x792428, slots 2..53) passes through a thunk that hooks the
+// submit of its OS interface (object +8) before jumping to the original. The
+// thunks keep every register, so any signature passes through.
+extern "C" {
+uintptr_t nyvaMfxOriginal[54];
+__attribute__((used)) void nyvaMfxSeen(void *self) { hookSubmit(*reinterpret_cast<uint8_t **>(static_cast<uint8_t *>(self) + 8)); }
+}
+#define NYVA_THUNK(i)                                                                                                      \
+	asm(".text\n.p2align 4\n_nyvaMfxThunk" #i ":\n"                                                                        \
+	    "push %rdi\npush %rsi\npush %rdx\npush %rcx\npush %r8\npush %r9\npush %rax\n"                                     \
+	    "call _nyvaMfxSeen\n"                                                                                              \
+	    "pop %rax\npop %r9\npop %r8\npop %rcx\npop %rdx\npop %rsi\npop %rdi\n"                                            \
+	    "jmp *(_nyvaMfxOriginal+" #i "*8)(%rip)\n");                                                                       \
+	extern "C" void nyvaMfxThunk##i();
+NYVA_THUNK(2) NYVA_THUNK(3) NYVA_THUNK(4) NYVA_THUNK(5) NYVA_THUNK(6) NYVA_THUNK(7) NYVA_THUNK(8) NYVA_THUNK(9)
+NYVA_THUNK(10) NYVA_THUNK(11) NYVA_THUNK(12) NYVA_THUNK(13) NYVA_THUNK(14) NYVA_THUNK(15) NYVA_THUNK(16) NYVA_THUNK(17)
+NYVA_THUNK(18) NYVA_THUNK(19) NYVA_THUNK(20) NYVA_THUNK(21) NYVA_THUNK(22) NYVA_THUNK(23) NYVA_THUNK(24) NYVA_THUNK(25)
+NYVA_THUNK(26) NYVA_THUNK(27) NYVA_THUNK(28) NYVA_THUNK(29) NYVA_THUNK(30) NYVA_THUNK(31) NYVA_THUNK(32) NYVA_THUNK(33)
+NYVA_THUNK(34) NYVA_THUNK(35) NYVA_THUNK(36) NYVA_THUNK(37) NYVA_THUNK(38) NYVA_THUNK(39) NYVA_THUNK(40) NYVA_THUNK(41)
+NYVA_THUNK(42) NYVA_THUNK(43) NYVA_THUNK(44) NYVA_THUNK(45) NYVA_THUNK(46) NYVA_THUNK(47) NYVA_THUNK(48) NYVA_THUNK(49)
+NYVA_THUNK(50) NYVA_THUNK(51) NYVA_THUNK(52) NYVA_THUNK(53)
+namespace {
+void (*const mfxThunks[54])() = {nullptr, nullptr, nyvaMfxThunk2, nyvaMfxThunk3, nyvaMfxThunk4, nyvaMfxThunk5, nyvaMfxThunk6,
+	nyvaMfxThunk7, nyvaMfxThunk8, nyvaMfxThunk9, nyvaMfxThunk10, nyvaMfxThunk11, nyvaMfxThunk12, nyvaMfxThunk13, nyvaMfxThunk14,
+	nyvaMfxThunk15, nyvaMfxThunk16, nyvaMfxThunk17, nyvaMfxThunk18, nyvaMfxThunk19, nyvaMfxThunk20, nyvaMfxThunk21, nyvaMfxThunk22,
+	nyvaMfxThunk23, nyvaMfxThunk24, nyvaMfxThunk25, nyvaMfxThunk26, nyvaMfxThunk27, nyvaMfxThunk28, nyvaMfxThunk29, nyvaMfxThunk30,
+	nyvaMfxThunk31, nyvaMfxThunk32, nyvaMfxThunk33, nyvaMfxThunk34, nyvaMfxThunk35, nyvaMfxThunk36, nyvaMfxThunk37, nyvaMfxThunk38,
+	nyvaMfxThunk39, nyvaMfxThunk40, nyvaMfxThunk41, nyvaMfxThunk42, nyvaMfxThunk43, nyvaMfxThunk44, nyvaMfxThunk45, nyvaMfxThunk46,
+	nyvaMfxThunk47, nyvaMfxThunk48, nyvaMfxThunk49, nyvaMfxThunk50, nyvaMfxThunk51, nyvaMfxThunk52, nyvaMfxThunk53};
+constexpr uintptr_t iclMfxVtable = 0x792428;
+bool hookMfx() {
+	auto *vtable = reinterpret_cast<uintptr_t *>(iclBase + iclMfxVtable);
+	// Slot 2 of the 25G332/25G342 build.
+	if (vtable[2] != iclBase + 0x1adab0) return false;
+	const long page = getpagesize();
+	for (uintptr_t start = reinterpret_cast<uintptr_t>(vtable + 2) & ~(page - 1); start < reinterpret_cast<uintptr_t>(vtable + 54); start += page)
+		if (mprotect(reinterpret_cast<void *>(start), page, PROT_READ | PROT_WRITE)) return false;
+	for (int i = 2; i < 54; i++) {
+		nyvaMfxOriginal[i] = vtable[i];
+		vtable[i] = reinterpret_cast<uintptr_t>(mfxThunks[i]);
+	}
+	return true;
 }
 
 // The ICL driver accepts only ICL device ids from its hw-caps query
@@ -1242,8 +1568,25 @@ bool forPixelProcess() {
 }
 
 int AVD_CreateAVDAccelerator(void **accelerator, const void *input, void *metadata) {
-	if (!load()) return 7;
 	if (forPixelProcess()) return 7;
+	if (iclMain() && !hevcEncoderClient()) {
+		static const bool icl = appleGvaTested() && loadIcl() && hookMfx();
+		if (!icl) return 7;
+		static const bool hevc = replacePointer<HcpCommand>(iclHcpVtable + 22 * 8, hcpDecodePicGen12, iclDecodePic, iclBase) &&
+			replacePointer<HcpCommand>(iclHcpVtable + 27 * 8, hcpDecodeSliceGen12, iclDecodeSlice, iclBase);
+		if (!hevc) return 7;
+		const int result = iclCreate(accelerator, input, metadata);
+		if (result || !*accelerator) return result;
+		auto *entry = reinterpret_cast<Decode *>(static_cast<uint8_t *>(*accelerator) + 0x58);
+		if (*entry != iclDecode) {
+			if (!iclDecodeOriginal) iclDecodeOriginal = *entry;
+			*entry = iclDecode;
+		}
+		static int logs;
+		if (logs++ < 2) syslog(LOG_NOTICE, "nyva: session on the ICL VA driver");
+		return 0;
+	}
+	if (!load()) return 7;
 	if (hevcEncoderClient()) {
 		static const bool icl = loadIcl() &&
 			at<void *>(reinterpret_cast<uint8_t *>(iclBase), iclSubmitSlot) == dlsym(RTLD_DEFAULT, "IOAccelVideoContextSubmitDataBuffers") &&
@@ -1332,6 +1675,7 @@ int AVD_CreateAVDAccelerator(void **accelerator, const void *input, void *metada
 
 extern "C" __attribute__((visibility("default")))
 int AVD_DestroyAVDAccelerator(void *accelerator) {
+	if (iclMain() && !hevcEncoderClient()) return iclDestroy(accelerator);
 	if (!load()) return 5;
 	if (hevcEncoderClient()) return iclDestroy(accelerator);
 	void *description = nullptr, *twin = nullptr;
