@@ -26,6 +26,7 @@
 #include <unistd.h>
 #include "vdenc_gen12.hpp"
 #include "hevcenc_gen12.hpp"
+#include "avcenc_gen12.hpp"
 #include <cstdio>
 #include <map>
 #include <syslog.h>
@@ -163,6 +164,15 @@ struct Frames { uint32_t count; uint32_t pad; uint8_t **frame; };
 // Tahoe's VDEnc H.264 frame (job type 0x20, value 0x4000) and the layout the
 // driver's VDEnc encoder reads: same SPS/PPS/slice objects, moved fields.
 template <typename T> T &at(uint8_t *p, size_t o) { return *reinterpret_cast<T *>(p + o); }
+void saveWords(const char *what, int n, const uint32_t *words, uint32_t count) {
+	char path[640] {};
+	confstr(_CS_DARWIN_USER_TEMP_DIR, path, sizeof(path));
+	snprintf(path + strlen(path), sizeof(path) - strlen(path), "nyva-%s-%02d.bin", what, n);
+	if (FILE *f = fopen(path, "wb")) {
+		fwrite(words, 4, count, f);
+		fclose(f);
+	}
+}
 uint8_t *driverEncodeFrame(uint8_t *t) {
 	auto *d = static_cast<uint8_t *>(calloc(1, 0x4b0));
 	if (!d) return nullptr;
@@ -456,6 +466,13 @@ long buildBatch(void *enc, void *frame, void *cmd, void *a3, void *a4, void *a5)
 	memcpy(r + 3, out.relocs, entries * sizeof(out.relocs[0]));
 	memset(r + 3 + entries * 5, 0, (kRecordWords - 3 - entries * 5) * 4);
 	at<uint32_t *>(c, 0x78) = r + kRecordWords;
+	static const bool save = access("/Users/Shared/nyva-enc-save", F_OK) == 0;
+	static int saved;
+	if (save && saved < 6) {
+		saved++;
+		saveWords("tglavc", saved, batch, static_cast<uint32_t>(end + 1));
+		saveWords("tglavcrec", saved, r, kRecordWords);
+	}
 	if (logs++ < 4)
 		syslog(LOG_NOTICE, "nyva: VDEnc batch %ld -> %ld dwords, %ld relocations", words, end, entries);
 	return result;
@@ -500,15 +517,6 @@ void logWords(const char *what, int n, const uint32_t *w, uint32_t count) {
 		       i + 6 < count ? w[i + 6] : 0, i + 7 < count ? w[i + 7] : 0);
 }
 
-void saveWords(const char *what, int n, const uint32_t *words, uint32_t count) {
-	char path[640] {};
-	confstr(_CS_DARWIN_USER_TEMP_DIR, path, sizeof(path));
-	snprintf(path + strlen(path), sizeof(path) - strlen(path), "nyva-%s-%02d.bin", what, n);
-	if (FILE *f = fopen(path, "wb")) {
-		fwrite(words, 4, count, f);
-		fclose(f);
-	}
-}
 
 long submitDecode(void *os, void *cmd, void *a2, void *a3, void *a4, void *a5) {
 	Submission sub {};
@@ -846,7 +854,12 @@ void avcDecodeToGen12(const Submission &sub) {
 		} else if (h >> 29 == 3) {
 			length = h >> 16 == 0x6800 ? 1 : (h & 0xfff) + 2;
 			if (i + length > n) { reason = "truncated"; break; }
+			if ((h >> 16) >= 0x7080 && (h >> 16) < 0x7100) { // VDENC_*: an encode batch
+				reason = "VDEnc command";
+				break;
+			}
 			if (h == 0x70000003) {
+				if (b[i + 1] & 0x10) { reason = "encode"; break; } // MFX_PIPE_MODE_SELECT CodecSelect
 				b[i + 1] &= ~0x40000U; // extended stream-out without a buffer
 				pipeMode = true;
 			} else if (h == 0x70010004) {
@@ -1066,6 +1079,42 @@ void hevcEncodeToGen12(void *cmd, const Submission &sub) {
 	if (hevcEncodeRun()) batch[6] = 0x00404e47;
 }
 
+// H.264 VDEnc encode batch -> Gen12 (avcenc_gen12.hpp), rewritten in the
+// command buffer like the HEVC one. /Users/Shared/nyva-avcenc-dry: converted
+// and saved, left unmarked (the kext ends it).
+void avcEncodeToGen12(void *cmd, const Submission &sub) {
+	static std::mutex lock;
+	static NyvaAvcEnc::Output out;
+	static int saved, logs;
+	static const bool dry = access("/Users/Shared/nyva-avcenc-dry", F_OK) == 0;
+	std::lock_guard<std::mutex> guard(lock);
+	auto *c = static_cast<uint8_t *>(cmd);
+	const bool ok = NyvaAvcEnc::convert(sub.batch, sub.words, sub.record, sub.length, out);
+	const long grow = ok ? static_cast<long>(out.words) - sub.words : 0;
+	const bool fits = ok && at<uint32_t *>(c, 0x148) == sub.batch && at<int32_t>(c, 0x15c) >= grow * 4 &&
+		at<int32_t>(c, 0x158) == static_cast<int32_t>(sub.words * 4);
+	if (logs++ < 4)
+		syslog(LOG_NOTICE, "nyva: H.264 encode batch %u -> %zu dwords (%s), remaining %d: %s", sub.words, out.words, out.reason,
+		       at<int32_t>(c, 0x15c), fits ? (dry ? "converted, dropped" : "run") : "dropped");
+	if (!fits) return;
+	// Dry: only the copy is saved; the batch stays Gen11 and the kext ends it.
+	if (dry) {
+		if (saved < 6) {
+			saved++;
+			saveWords("avcenc", saved, out.batch, static_cast<uint32_t>(out.words));
+			saveWords("avcencrec", saved, out.relocs, static_cast<uint32_t>(out.relocWords));
+		}
+		return;
+	}
+	auto *batch = const_cast<uint32_t *>(sub.batch);
+	memcpy(batch, out.batch, out.words * 4);
+	memcpy(sub.record, out.relocs, out.relocWords * 4);
+	at<uint32_t *>(c, 0x150) = batch + out.words;
+	at<int32_t>(c, 0x158) += static_cast<int32_t>(grow * 4);
+	at<int32_t>(c, 0x15c) -= static_cast<int32_t>(grow * 4);
+	batch[6] = 0x00404e47;
+}
+
 long iclSubmit(void *os, void *cmd, void *a2, void *a3, void *a4, void *a5) {
 	Submission sub {};
 	if (hevcEncoderClient()) {
@@ -1082,7 +1131,19 @@ long iclSubmit(void *os, void *cmd, void *a2, void *a3, void *a4, void *a5) {
 	}
 	static const bool dump = access("/Users/Shared/nyva-vp9-dump", F_OK) == 0;
 	static int dumps, logs;
-	if (findSubmission(os, cmd, sub) && sub.words && std::find(sub.batch, sub.batchEnd, 0x70000003U) != sub.batchEnd) {
+	findSubmission(os, cmd, sub);
+	static const bool encSave = access("/Users/Shared/nyva-enc-save", F_OK) == 0;
+	static int encSaved;
+	if (encSave && sub.words > 16 && encSaved < 12) {
+		encSaved++;
+		saveWords("iclbatch", encSaved, sub.batch, sub.words);
+		if (sub.record) saveWords("iclrecord", encSaved, sub.record, sub.length);
+	}
+	if (iclMain() && sub.words && sub.record && std::find(sub.batch, sub.batchEnd, 0x70800000U) != sub.batchEnd) {
+		avcEncodeToGen12(cmd, sub);
+		return iclSubmitOriginal(os, cmd, a2, a3, a4, a5);
+	}
+	if (sub.words && std::find(sub.batch, sub.batchEnd, 0x70000003U) != sub.batchEnd) {
 		avcDecodeToGen12(sub);
 		return iclSubmitOriginal(os, cmd, a2, a3, a4, a5);
 	}
@@ -1091,7 +1152,8 @@ long iclSubmit(void *os, void *cmd, void *a2, void *a3, void *a4, void *a5) {
 		hevcDecodeToGen12(sub);
 		return iclSubmitOriginal(os, cmd, a2, a3, a4, a5);
 	}
-	if (sub.words) {
+	// Only HCP (VP9) batches go on; anything else stays Gen11 and the kext ends it.
+	if (sub.words && std::find(sub.batch, sub.batchEnd, 0x73800005U) != sub.batchEnd) {
 		const bool safe = iclToGen12(sub);
 		if (dump && sub.words > 16 && dumps++ < 3) {
 			logWords("vp9 batch", dumps, sub.batch, sub.words);
@@ -1112,6 +1174,42 @@ long iclSubmit(void *os, void *cmd, void *a2, void *a3, void *a4, void *a5) {
 		}
 	}
 	return iclSubmitOriginal(os, cmd, a2, a3, a4, a5);
+}
+
+// Bring-up trace (/Users/Shared/nyva-bb-trace): methods that write into a
+// second-level batch (no command buffer): MHW_BATCH_BUFFER guess iCurrent
+// +0x154, pData +0x160.
+}
+extern "C" __attribute__((used)) void nyvaTraceBatch(const char *what, int slot, void *buffer, void *batch) {
+	static const bool trace = access("/Users/Shared/nyva-bb-trace", F_OK) == 0;
+	static int logs;
+	if (!trace || buffer || !batch || logs >= 40) return;
+	logs++;
+	auto *b = static_cast<uint8_t *>(batch);
+	auto *data = *reinterpret_cast<uint32_t **>(b + 0x160);
+	const int current = *reinterpret_cast<int32_t *>(b + 0x154);
+	syslog(LOG_NOTICE, "nyva: %s slot %d writes batch %p: %08x %08x %08x %08x %08x %08x data %p current %d", what, slot, batch,
+	       *reinterpret_cast<uint32_t *>(b + 0x148), *reinterpret_cast<uint32_t *>(b + 0x14c), *reinterpret_cast<uint32_t *>(b + 0x150),
+	       *reinterpret_cast<uint32_t *>(b + 0x154), *reinterpret_cast<uint32_t *>(b + 0x158), *reinterpret_cast<uint32_t *>(b + 0x15c),
+	       data, current);
+}
+namespace {
+Any vdencTraceOriginal[2][24];
+template <int V, int I> long vdencTrace(void *self, void *a, void *b, void *c, void *d, void *e) {
+	auto *batch = static_cast<uint8_t *>(b);
+	uint32_t *at = nullptr;
+	if (!a && batch && *reinterpret_cast<uint32_t **>(batch + 0x160))
+		at = *reinterpret_cast<uint32_t **>(batch + 0x160) + *reinterpret_cast<int32_t *>(batch + 0x154) / 4;
+	nyvaTraceBatch(V ? "VDEnc ext" : "VDEnc", I, a, b);
+	const long result = vdencTraceOriginal[V][I](self, a, b, c, d, e);
+	static int logs;
+	if (at && logs++ < 40) syslog(LOG_NOTICE, "nyva: VDEnc%s slot %d wrote %08x %08x", V ? " ext" : "", I, at[0], at[1]);
+	static int saved;
+	if (at && at[0] == 0x70850021 && saved < 4) saveWords("iclimg", ++saved, *reinterpret_cast<uint32_t **>(batch + 0x160), 21 + 35);
+	return result;
+}
+template <int V, int... I> void vdencTraceAll(uintptr_t vtable, std::integer_sequence<int, I...>) {
+	((I >= 2 ? (void)replacePointer<Any>(vtable + I * 8, vdencTrace<V, I>, vdencTraceOriginal[V][I], iclBase) : (void)0), ...);
 }
 
 // The OS interface's submit (+0x2d0) is the driver's own Mos function.
@@ -1203,12 +1301,15 @@ long hcpSurfaceGen12(void *self, uint8_t *buffer, void *params) {
 // thunks keep every register, so any signature passes through.
 extern "C" {
 uintptr_t nyvaMfxOriginal[54];
-__attribute__((used)) void nyvaMfxSeen(void *self) { hookSubmit(*reinterpret_cast<uint8_t **>(static_cast<uint8_t *>(self) + 8)); }
+__attribute__((used)) void nyvaMfxSeen(void *self, void *buffer, void *batch, int slot) {
+	hookSubmit(*reinterpret_cast<uint8_t **>(static_cast<uint8_t *>(self) + 8));
+	nyvaTraceBatch("MFX", slot, buffer, batch);
+}
 }
 #define NYVA_THUNK(i)                                                                                                      \
 	asm(".text\n.p2align 4\n_nyvaMfxThunk" #i ":\n"                                                                        \
 	    "push %rdi\npush %rsi\npush %rdx\npush %rcx\npush %r8\npush %r9\npush %rax\n"                                     \
-	    "call _nyvaMfxSeen\n"                                                                                              \
+	    "mov $" #i ", %ecx\ncall _nyvaMfxSeen\n"                                                                          \
 	    "pop %rax\npop %r9\npop %r8\npop %rcx\npop %rdx\npop %rsi\npop %rdi\n"                                            \
 	    "jmp *(_nyvaMfxOriginal+" #i "*8)(%rip)\n");                                                                       \
 	extern "C" void nyvaMfxThunk##i();
@@ -1228,6 +1329,24 @@ void (*const mfxThunks[54])() = {nullptr, nullptr, nyvaMfxThunk2, nyvaMfxThunk3,
 	nyvaMfxThunk39, nyvaMfxThunk40, nyvaMfxThunk41, nyvaMfxThunk42, nyvaMfxThunk43, nyvaMfxThunk44, nyvaMfxThunk45, nyvaMfxThunk46,
 	nyvaMfxThunk47, nyvaMfxThunk48, nyvaMfxThunk49, nyvaMfxThunk50, nyvaMfxThunk51, nyvaMfxThunk52, nyvaMfxThunk53};
 constexpr uintptr_t iclMfxVtable = 0x792428;
+// Slot 17, AddMfxAvcImgCmd(cmd buffer, batch buffer, params): the encoder
+// writes MFX_AVC_IMG_STATE into its second-level batch (MHW_BATCH_BUFFER:
+// iCurrent +0x154, pData +0x160). Gen12 takes InterMbMaxSz 0xfff (DW6), as the
+// Gen12 driver programs it; the slice statistics (DW11 bit 31) and extended
+// rho-domain statistics (DW17) stream-outs stay off, as on the Gen12 path.
+long mfxAvcImageGen12(void *self, uint8_t *buffer, uint8_t *batch, void *params) {
+	nyvaMfxSeen(self, buffer, batch, 17);
+	uint32_t *image = nullptr;
+	if (buffer) image = at<uint32_t *>(buffer, 0x150);
+	else if (batch && at<uint32_t *>(batch, 0x160)) image = at<uint32_t *>(batch, 0x160) + at<int32_t>(batch, 0x154) / 4;
+	const long result = reinterpret_cast<long (*)(void *, uint8_t *, uint8_t *, void *)>(nyvaMfxOriginal[17])(self, buffer, batch, params);
+	if (!result && image && image[0] == 0x71000013 && iclMain()) {
+		image[6] = (image[6] & 0xffff) | 0x0fff0000;
+		image[11] &= ~(1U << 31);
+		image[17] = 0;
+	}
+	return result;
+}
 bool hookMfx() {
 	auto *vtable = reinterpret_cast<uintptr_t *>(iclBase + iclMfxVtable);
 	// Slot 2 of the 25G332/25G342 build.
@@ -1239,6 +1358,7 @@ bool hookMfx() {
 		nyvaMfxOriginal[i] = vtable[i];
 		vtable[i] = reinterpret_cast<uintptr_t>(mfxThunks[i]);
 	}
+	vtable[17] = reinterpret_cast<uintptr_t>(mfxAvcImageGen12);
 	return true;
 }
 
@@ -1493,6 +1613,13 @@ constexpr uintptr_t iclFactorySlot = 0x790368, iclFactory = 0x1583c0;
 using Factory = long (*)(void *, uint32_t *, void *, void *, void *);
 Factory iclFactoryOriginal;
 long encFactory(void *self, uint32_t *settings, void *a, void *b, void *c) {
+	static int logs;
+	if (settings && logs++ < 8) syslog(LOG_NOTICE, "nyva: codec factory function %#x mode %#x", settings[0], settings[1]);
+	// H.264 (mode 0x10) in ICL main: VDEnc as well.
+	if (settings && settings[1] == 0x10 && settings[0] == 8 && iclMain() && !hevcEncoderClient()) {
+		settings[0] = 0x20;
+		syslog(LOG_NOTICE, "nyva: H.264 encoder: VDEnc");
+	}
 	if (settings && settings[1] == 0x16 && settings[0] == 8) {
 		settings[0] = 0x20;
 		syslog(LOG_NOTICE, "nyva: HEVC encoder: VDEnc");
@@ -1572,6 +1699,17 @@ int AVD_CreateAVDAccelerator(void **accelerator, const void *input, void *metada
 	if (iclMain() && !hevcEncoderClient()) {
 		static const bool icl = appleGvaTested() && loadIcl() && hookMfx();
 		if (!icl) return 7;
+		static const bool bbTrace = [] {
+			if (access("/Users/Shared/nyva-bb-trace", F_OK) == 0) {
+				vdencTraceAll<0>(0x790b28, std::make_integer_sequence<int, 24>{});
+				vdencTraceAll<1>(0x793548, std::make_integer_sequence<int, 24>{});
+			}
+			return true;
+		}();
+		(void)bbTrace;
+		static const bool factory = at<uintptr_t>(reinterpret_cast<uint8_t *>(iclBase), iclFactorySlot) == iclBase + iclFactory &&
+			replacePointer<Factory>(iclFactorySlot, encFactory, iclFactoryOriginal, iclBase);
+		if (!factory) return 7;
 		static const bool hevc = replacePointer<HcpCommand>(iclHcpVtable + 22 * 8, hcpDecodePicGen12, iclDecodePic, iclBase) &&
 			replacePointer<HcpCommand>(iclHcpVtable + 27 * 8, hcpDecodeSliceGen12, iclDecodeSlice, iclBase);
 		if (!hevc) return 7;
