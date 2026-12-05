@@ -183,9 +183,10 @@ inline bool convert(const uint32_t *in, size_t words, const uint32_t *record, si
 		d[0] = (d[0] & ~(0xfffffU << 5)) | to << 5;
 		return true;
 	};
-	// MFX_PIPE_BUF_ADDR_STATE references (DW19..50) stay unbound, as on the
-	// Gen12 path: with VDEnc the PAK takes its reference pixels from VDEnc
-	// (FwdRef0..), and any bound slot faulted on Gen12 (memory CAT, I and P).
+	// MFX_PIPE_BUF_ADDR_STATE references (DW19..50) keep the driver's
+	// relocations (all 16 slots, as Intel's Gen12 driver fills them): the PAK
+	// reads its chroma reference there. Unbound, P frames predicted chroma
+	// from address 0 and drifted to garbage (luma came out right).
 	size_t mfxPba = 0, bsp = 0;
 	for (size_t a = 10; a < words; a += commandLength(in[a]) ? commandLength(in[a]) : 1) {
 		if (in[a] == 0x70020042 && !mfxPba) mfxPba = a;
@@ -193,10 +194,6 @@ inline bool convert(const uint32_t *in, size_t words, const uint32_t *record, si
 	}
 	for (size_t k = 3; k + 5 <= length && record[k] & 1; k += 5) {
 		const uint32_t *e = record + k, from = e[0] >> 5 & 0xfffff;
-		if (mfxPba && from >= mfxPba + 19 && from <= mfxPba + 49) {
-			out[map[from]] = 0, out[map[from] + 1] = 0;
-			continue;
-		}
 		// Row stores this converter puts in the cache (MFX intra and
 		// deblocking, BSD/MPC and MPR): the driver's own buffers, which it
 		// allocates for some picture sizes (2560 wide: the deblocking one), are
