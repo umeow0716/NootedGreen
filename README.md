@@ -1,5 +1,11 @@
 # NootedYellow
 
+[![Watch the NootedYellow demo](docs/media/nootedyellow-demo.jpg)](https://youtu.be/-3AuzOD92CA)
+
+[Watch the demo (3 min, no audio)](https://youtu.be/-3AuzOD92CA). It shows
+the VM booting in virt-manager, connecting through Looking Glass, and running
+a browser display test. Motion test by [Blur Busters TestUFO](https://www.testufo.com/).
+
 Lilu plugin that runs Apple's graphics drivers on an Intel Xe-LP SR-IOV
 virtual function inside a macOS Tahoe virtual machine. The default stack is
 Tahoe's own Ice Lake driver (Metal 3), translated for the Gen12 GPU; the older
@@ -85,11 +91,8 @@ Releases ship the kext and the two ICL front bundles. On the guest:
    (`-nyicl nysched=4 -nymediaadapter`).
 2. Install `NootedYellowICLMTLDriver.bundle` and `NootedYellowICLGLDriver.bundle`
    with `sudo tools/install-bundle.sh NootedYellowICLMTLDriver.bundle
-   NootedYellowICLGLDriver.bundle`. It puts them in `/Library/GPUBundles` and
-   their code in `/usr/local/lib/NootedYellow`: sandboxed system daemons may
-   not load code from `/Library/GPUBundles`, and without it screen recording
-   (`replayd`) has no Metal and records a green picture. Bundles copied with
-   `cp -R` by older instructions should be reinstalled this way.
+   NootedYellowICLGLDriver.bundle`. The installer keeps both ICL front
+   executables inside their bundles in `/Library/GPUBundles`.
 3. Optional, for hardware video: build and install the media adapter on the
    guest with `sudo tools/nyva/install.sh` (needs the Command Line Tools). It
    runs Tahoe's own Ice Lake VA driver, so nothing else is needed: H.264

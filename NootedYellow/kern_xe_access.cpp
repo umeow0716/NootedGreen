@@ -41,9 +41,12 @@ bool allowed(void *vnode, bool executable) {
     if (client == XeDataPolicy::Client::WebKitGPU) {
         // Current process lifetime covers these kernel queries; do not cache by
         // PID/path (exec and PID reuse would invalidate such a cache).
-        return signingIdentity && platformBinary && signatureValid &&
-            XeDataPolicy::webKitGPU(signingIdentity(process),
-                platformBinary(process) != 0, signatureValid(process) != 0);
+        if (!signingIdentity || !platformBinary || !signatureValid) return false;
+        const auto identity = signingIdentity(process);
+        const bool platform = platformBinary(process) != 0;
+        const bool valid = signatureValid(process) != 0;
+        return XeDataPolicy::webKitGPU(identity, platform, valid) ||
+            XeDataPolicy::replaydExecutable(identity, platform, valid, path);
     }
     // The native compiler exception is only needed on Sonoma and later.
     if (getKernelVersion() < KernelVersion::Sonoma) return false;

@@ -60,6 +60,14 @@ inline Client clientForFile(const char *path, bool executable) {
     return !strcmp(path, "AppleIntelTGLGraphicsMTLDriver") || !strcmp(path, "descriptor.dylib") ||
         !strcmp(path, "impostor.dylib") || !strcmp(path, "libigdmd.dylib") ? Client::WebKitGPU : Client::None;
 }
+// Screen recording maps the ICL Metal front and VA adapter in replayd.
+inline bool replaydExecutable(const char *identity, bool platformBinary, bool valid, const char *path) {
+    if (!platformBinary || !valid || !identity || strcmp(identity, "com.apple.replayd") || !path) return false;
+    constexpr const char data[] = "/System/Volumes/Data";
+    if (!strncmp(path, data, sizeof(data)-1)) path += sizeof(data)-1;
+    return !strcmp(path, "/Library/GPUBundles/NootedYellowICLMTLDriver.bundle/Contents/MacOS/NootedYellowICLMTLDriver") ||
+        !strcmp(path, "/Library/GPUBundles/NootedYellowTGLMediaAdapter.bundle/Contents/MacOS/NootedYellowTGLMediaAdapter");
+}
 inline bool readOnly(int mode) { return mode == 1; } // FREAD, no create/truncate/write flags.
 inline bool executeOnly(int prot, int flags) {
     return (prot == 4 || prot == 5) && (flags & 3) == 2; // RX/X, MAP_PRIVATE.

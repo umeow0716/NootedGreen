@@ -37,7 +37,6 @@ if ls kernels/*.gen12 >/dev/null 2>&1; then
 	mkdir -p "$stage/Contents/Resources"
 	install -m 644 kernels/*.gen12 "$stage/Contents/Resources/"
 fi
-# The adapter's code goes to /usr/local/lib/NootedYellow (see install-bundle.sh).
 ../install-bundle.sh "$stage"
 # AppleGVAHEVCEncoder loads the VA driver its IOGVACodec names (Gen11) from /Library/GPUBundles first: point that name at the adapter.
 alias=/Library/GPUBundles/AppleIntelICLGraphicsVADriver.bundle
