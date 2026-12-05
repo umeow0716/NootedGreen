@@ -282,13 +282,44 @@ int decodeScaled(Decode original, void *self, void *raw, void *out, ScaleWork *s
 	return result;
 }
 
+// The ICL driver's type-2 0x1000 job (frame analysis of the encoder's input,
+// on the render engine) ends with a fence token (sideband 0x38000) on a video
+// context command stream that the kernel retires as empty: it clears the
+// fence slot (IGAccelVideoContext::endCommandStream, slot * 16) only for a
+// stream with commands. The job's event pool (command +0x10: fence slots +0x28,
+// bytes +0x30, recursive mutex +0xd8) takes a slot only when it is clear (iclva
+// 0x213a6), so the job took all 32 slots, then failed (Command[0] err = 7,
+// encoder restart). After the job returns, a set slot of its pool can only be
+// such a leftover (the pool takes and submits a slot under its mutex).
+void releaseJobFences(Frames *frames, uint32_t count) {
+	static int logs;
+	for (uint32_t i = 0; i < count; i++) {
+		auto *job = frames->frame[i];
+		if (!job || at<uint32_t>(job, 0) != 2 || at<uint64_t>(job, 8) != 0x1000) continue;
+		auto *command = at<uint8_t *>(job, 0x18);
+		auto *pool = command ? at<uint8_t *>(command, 0x10) : nullptr;
+		auto *slots = pool ? at<uint32_t *>(pool, 0x28) : nullptr;
+		const uint64_t bytes = pool ? at<uint64_t>(pool, 0x30) : 0;
+		if (!slots || !bytes || bytes > 0x10000) continue;
+		auto *lock = reinterpret_cast<pthread_mutex_t *>(pool + 0xd8);
+		pthread_mutex_lock(lock);
+		uint32_t released = 0;
+		for (uint64_t k = 0; k < bytes / 16; k++)
+			if (slots[k * 4] == 1) slots[k * 4] = 0, released++;
+		pthread_mutex_unlock(lock);
+		if (released && logs++ < 2) syslog(LOG_NOTICE, "nyva: analysis job fence slots released (%u)", released);
+	}
+}
+
 // ICL main: the decode entry (table +0x58) with the CPU scaler.
 Decode iclDecodeOriginal;
 int iclDecode(void *self, void *raw, void *out) {
 	auto *frames = static_cast<Frames *>(raw);
 	const uint32_t count = frames && frames->frame ? frames->count : 0;
 	ScaleWork scales[count ? count : 1];
-	return decodeScaled(iclDecodeOriginal, self, raw, out, scales);
+	const int result = decodeScaled(iclDecodeOriginal, self, raw, out, scales);
+	releaseJobFences(frames, count);
+	return result;
 }
 
 int decode(void *self, void *raw, void *out) {

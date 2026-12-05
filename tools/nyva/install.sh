@@ -29,6 +29,7 @@ if [ -n "$donor" ]; then
 	install -m 755 "$work/driver" "$bundle/Contents/MacOS/AppleIntelTGLGraphicsVADriver"
 	codesign -f -s - "$bundle/Contents/MacOS/AppleIntelTGLGraphicsVADriver"
 else
+	rm -f "$bundle/Contents/MacOS/AppleIntelTGLGraphicsVADriver"
 	echo "no TGL donor VA driver: ICL personality only"
 fi
 if ls kernels/*.gen12 >/dev/null 2>&1; then
@@ -42,6 +43,6 @@ rm -rf "$alias"
 mkdir -p "$alias/Contents/MacOS"
 cp "$bundle/Contents/Info.plist" "$alias/Contents/Info.plist"
 ln -s "$bundle/Contents/MacOS/NootedYellowTGLMediaAdapter" "$alias/Contents/MacOS/AppleIntelICLGraphicsVADriver"
-[ -n "$donor" ] && ln -s "$bundle/Contents/MacOS/AppleIntelTGLGraphicsVADriver" "$alias/Contents/MacOS/AppleIntelTGLGraphicsVADriver"
-[ -d "$bundle/Contents/Resources" ] && ln -s "$bundle/Contents/Resources" "$alias/Contents/Resources"
+if [ -n "$donor" ]; then ln -s "$bundle/Contents/MacOS/AppleIntelTGLGraphicsVADriver" "$alias/Contents/MacOS/AppleIntelTGLGraphicsVADriver"; fi
+if [ -d "$bundle/Contents/Resources" ]; then ln -s "$bundle/Contents/Resources" "$alias/Contents/Resources"; fi
 rm -rf "$work"

@@ -881,8 +881,19 @@ namespace {
 					if (!dynamicBase || !vfPpgttRead(root, dynamicBase + iddStart + (batch[k + 1] & 0x3F) * 32, idd, 8))
 						return refuse("media interface descriptor unreadable", k);
 					kernels++;
-					if (!kernelOk(idd[0], k))
-						return false;
+					// Untranslated (the ICL VA driver's frame analysis kernels of
+					// H.264 encode): the walker becomes MI_NOOPs and the rest of the
+					// batch, with its completion stores, runs instead of the whole
+					// batch being dropped. The analysis results stay unwritten.
+					if (!kernelOk(idd[0], k)) {
+						for (uint32_t j = 0; j < cl; j += 16)
+							if (!noop(k + j, cl - j < 16 ? cl - j : 16))
+								return false;
+						static uint32_t skipped = 0;
+						const uint32_t n = ++skipped;
+						if (!(n & (n - 1)))
+							SYSLOG("nyellow", "ICLRUN: ctx=%u media walker %04x of an untranslated kernel skipped (#%u)", id, op, n);
+					}
 				} else if (op == 0x7105) {
 					uint32_t idd[8] {};
 					if (!dynamicBase || !vfPpgttRead(root, dynamicBase + iddStart + (batch[k + 1] & 0x3F) * 32, idd, 8))
