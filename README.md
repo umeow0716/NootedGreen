@@ -19,6 +19,25 @@ GPUs may work but have not been tried.
 [Setup guide](docs/setup-guide.md) for the Linux host, Looking Glass, and
 the macOS guest.
 
+| Feature | Status | Notes |
+|---|:---:|---|
+| Metal 3 | ✅ | ICL stack; the TGL stack gives Metal 2 |
+| WindowServer compositing (transparency, blur) | ✅ | |
+| OpenGL / OpenCL | ✅ | Hardware, through the ICL GL front bundle |
+| MPS, MPSGraph, Core ML on the GPU | ✅ | |
+| Safari WebGL / WebGL2 / WebGPU | ✅ | WebGPU needs a one-time `defaults write`, see below |
+| H.264 decode / encode | ✅ | Encode: I/P frames (Gen12 VDEnc has no H.264 B frames) |
+| HEVC decode / encode (Main, Main 10) | ✅ | Encode includes B frames |
+| VP9 decode (profiles 0 and 2) | ✅ | Up to 4096 wide |
+| Screen recording (QuickTime, Shift-Cmd-5), ScreenCaptureKit | ✅ | |
+| Looking Glass output, 1920x1080 at 144 Hz | ✅ | Through [lg-macos](https://github.com/umeow0716/lg-macos) |
+| Other Xe-LP iGPUs (12th-14th gen) | ⚠️ | Untested; only `8086:a7a8` has been tried |
+| AV1, ProRes, MPEG-2, VC-1, JPEG hardware codecs | ❌ | macOS has no hardware path for them on this GPU |
+| Physical display outputs (HDMI, DP, internal panel) | ❌ | A VF has no display engine |
+| Resolutions above 1920x1080, multiple displays | ❌ | QEMU's virtio-vga has 8 MiB of VRAM |
+| Sleep / wake | ❌ | Not supported |
+| macOS releases other than Tahoe | ❌ | |
+
 ## Status
 
 Working on macOS Tahoe 26.7 (`25G229`), 26.7.2 (`25G332`) and 26.7.3 (`25G342`):
