@@ -468,7 +468,7 @@ long buildBatch(void *enc, void *frame, void *cmd, void *a3, void *a4, void *a5)
 	at<uint32_t *>(c, 0x78) = r + kRecordWords;
 	static const bool save = access("/Users/Shared/nyva-enc-save", F_OK) == 0;
 	static int saved;
-	if (save && saved < 6) {
+	if (save && saved < 16) {
 		saved++;
 		saveWords("tglavc", saved, batch, static_cast<uint32_t>(end + 1));
 		saveWords("tglavcrec", saved, r, kRecordWords);
@@ -492,7 +492,7 @@ Submit driverSubmit;
 // A submission's batch (command buffer +0x148..+0x150) and its generic 0x82
 // relocation record, which ends at the context's sideband cursor (os: *os +8 +
 // index (os +8) * 0x15c0, sideband +0x20). Same layout in both VA drivers.
-struct Submission { const uint32_t *batch, *batchEnd; uint32_t words; uint32_t *record; uint32_t length; };
+struct Submission { const uint32_t *batch, *batchEnd; uint32_t words; uint32_t *record; uint32_t length; uint32_t **cursor; };
 bool findSubmission(void *os, void *cmd, Submission &s) {
 	auto *o = static_cast<uint8_t *>(os);
 	auto *ctx = o ? at<uint8_t *>(o, 0) : nullptr;
@@ -507,7 +507,19 @@ bool findSubmission(void *os, void *cmd, Submission &s) {
 			if ((*w & 0xffff) == 0x8200 && w + (*w >> 16) == sb[0]) { s.record = w; break; }
 	s.words = s.batch && s.batchEnd > s.batch ? static_cast<uint32_t>(s.batchEnd - s.batch) : 0;
 	s.length = s.record ? s.record[0] >> 16 : 0;
+	s.cursor = s.record ? sb : nullptr;
 	return true;
+}
+
+// The kernel applies the relocation entries up to the sideband's second
+// cursor (sb[1], record + 3 + entries * 5), not up to the first invalid entry:
+// a converter that adds entries must move it, or the extra ones (the last
+// status stores) are never patched and write to GPU address 0.
+void syncRecordCursor(const Submission &s) {
+	if (!s.cursor || !s.record) return;
+	uint32_t k = 3;
+	while (k + 5 <= s.length && s.record[k] & 1) k += 5;
+	if (s.cursor[1] >= s.record && s.cursor[1] <= s.record + s.length) s.cursor[1] = s.record + k;
 }
 
 void logWords(const char *what, int n, const uint32_t *w, uint32_t count) {
@@ -535,7 +547,7 @@ long submitDecode(void *os, void *cmd, void *a2, void *a3, void *a4, void *a5) {
 		static int dumps, logs;
 		static const bool save = access("/Users/Shared/nyva-hcp-save", F_OK) == 0;
 		static int saved;
-		if (save && saved < 6) {
+		if (save && saved < 16) {
 			saved++;
 			saveWords("tglbatch", saved, batch, words);
 			if (record) saveWords("tglrecord", saved, record, length);
@@ -593,6 +605,7 @@ long submitDecode(void *os, void *cmd, void *a2, void *a3, void *a4, void *a5) {
 		memcpy(record + k, chroma, 5 * 4);
 		record[k] += 1 << 5; // next dword: DW5
 		record[k + 5] = 0;
+		syncRecordCursor(sub);
 	}
 	static int logs;
 	if (fixed && logs++ < 2)
@@ -1079,6 +1092,7 @@ void hevcEncodeToGen12(void *cmd, const Submission &sub) {
 	if (hevcEncodeRun()) batch[6] = 0x00404e47;
 }
 
+extern uint32_t *avcImageBatch;
 // H.264 VDEnc encode batch -> Gen12 (avcenc_gen12.hpp), rewritten in the
 // command buffer like the HEVC one. /Users/Shared/nyva-avcenc-dry: converted
 // and saved, left unmarked (the kext ends it).
@@ -1089,13 +1103,25 @@ void avcEncodeToGen12(void *cmd, const Submission &sub) {
 	static const bool dry = access("/Users/Shared/nyva-avcenc-dry", F_OK) == 0;
 	std::lock_guard<std::mutex> guard(lock);
 	auto *c = static_cast<uint8_t *>(cmd);
+	static const bool experiment = [] {
+		if (FILE *f = fopen("/Users/Shared/nyva-avcexp", "r")) {
+			if (fscanf(f, "%u", &NyvaAvcEnc::experiment) != 1) NyvaAvcEnc::experiment = 0;
+			fclose(f);
+			syslog(LOG_NOTICE, "nyva: H.264 encode experiment %#x", NyvaAvcEnc::experiment);
+		}
+		return true;
+	}();
+	(void)experiment;
 	const bool ok = NyvaAvcEnc::convert(sub.batch, sub.words, sub.record, sub.length, out);
 	const long grow = ok ? static_cast<long>(out.words) - sub.words : 0;
 	const bool fits = ok && at<uint32_t *>(c, 0x148) == sub.batch && at<int32_t>(c, 0x15c) >= grow * 4 &&
 		at<int32_t>(c, 0x158) == static_cast<int32_t>(sub.words * 4);
-	if (logs++ < 4)
-		syslog(LOG_NOTICE, "nyva: H.264 encode batch %u -> %zu dwords (%s), remaining %d: %s", sub.words, out.words, out.reason,
+	if (logs++ < 64) {
+		const uint32_t *slice = std::find(sub.batch, sub.batchEnd, 0x71030009U);
+		syslog(LOG_NOTICE, "nyva: H.264 encode batch %u -> %zu dwords (%s), slice type %u qp %u, remaining %d: %s", sub.words, out.words, out.reason,
+		       slice + 3 < sub.batchEnd ? slice[1] & 0xf : 99, slice + 3 < sub.batchEnd ? slice[3] >> 16 & 0x3f : 99,
 		       at<int32_t>(c, 0x15c), fits ? (dry ? "converted, dropped" : "run") : "dropped");
+	}
 	if (!fits) return;
 	// Dry: only the copy is saved; the batch stays Gen11 and the kext ends it.
 	if (dry) {
@@ -1103,8 +1129,18 @@ void avcEncodeToGen12(void *cmd, const Submission &sub) {
 			saved++;
 			saveWords("avcenc", saved, out.batch, static_cast<uint32_t>(out.words));
 			saveWords("avcencrec", saved, out.relocs, static_cast<uint32_t>(out.relocWords));
+			if (avcImageBatch) saveWords("avcenc2nd", saved, avcImageBatch, 256);
 		}
 		return;
+	}
+	static const bool save = access("/Users/Shared/nyva-enc-save", F_OK) == 0;
+	if (save && saved < 16) {
+		saved++;
+		saveWords("avcrun", saved, out.batch, static_cast<uint32_t>(out.words));
+		saveWords("avcrunrec", saved, out.relocs, static_cast<uint32_t>(out.relocWords));
+		saveWords("avcrunin", saved, sub.batch, sub.words);
+		saveWords("avcruninrec", saved, sub.record, sub.length);
+		if (avcImageBatch) saveWords("avcrun2nd", saved, avcImageBatch, 1024);
 	}
 	auto *batch = const_cast<uint32_t *>(sub.batch);
 	memcpy(batch, out.batch, out.words * 4);
@@ -1127,13 +1163,18 @@ long iclSubmit(void *os, void *cmd, void *a2, void *a3, void *a4, void *a5) {
 		if (findSubmission(os, cmd, sub) && sub.words && sub.record &&
 		    std::find(sub.batch, sub.batchEnd, 0x73800005U) != sub.batchEnd)
 			hevcEncodeToGen12(cmd, sub);
+			syncRecordCursor(sub);
 		return iclSubmitOriginal(os, cmd, a2, a3, a4, a5);
 	}
 	static const bool dump = access("/Users/Shared/nyva-vp9-dump", F_OK) == 0;
 	static int dumps, logs;
 	findSubmission(os, cmd, sub);
 	static const bool encSave = access("/Users/Shared/nyva-enc-save", F_OK) == 0;
-	static int encSaved;
+	static int encSaved, smallLogged;
+	if (encSave && sub.words && sub.words <= 16 && smallLogged < 8) {
+		logWords("small batch", ++smallLogged, sub.batch, sub.words);
+		if (sub.record) logWords("small record", smallLogged, sub.record, sub.length);
+	}
 	if (encSave && sub.words > 16 && encSaved < 12) {
 		encSaved++;
 		saveWords("iclbatch", encSaved, sub.batch, sub.words);
@@ -1141,20 +1182,24 @@ long iclSubmit(void *os, void *cmd, void *a2, void *a3, void *a4, void *a5) {
 	}
 	if (iclMain() && sub.words && sub.record && std::find(sub.batch, sub.batchEnd, 0x70800000U) != sub.batchEnd) {
 		avcEncodeToGen12(cmd, sub);
+		syncRecordCursor(sub);
 		return iclSubmitOriginal(os, cmd, a2, a3, a4, a5);
 	}
 	if (sub.words && std::find(sub.batch, sub.batchEnd, 0x70000003U) != sub.batchEnd) {
 		avcDecodeToGen12(sub);
+		syncRecordCursor(sub);
 		return iclSubmitOriginal(os, cmd, a2, a3, a4, a5);
 	}
 	if (iclMain() && sub.words && std::find(sub.batch, sub.batchEnd, 0x73800005U) != sub.batchEnd &&
 	    std::find(sub.batch, sub.batchEnd, 0x73b0000aU) == sub.batchEnd) {
 		hevcDecodeToGen12(sub);
+		syncRecordCursor(sub);
 		return iclSubmitOriginal(os, cmd, a2, a3, a4, a5);
 	}
 	// Only HCP (VP9) batches go on; anything else stays Gen11 and the kext ends it.
 	if (sub.words && std::find(sub.batch, sub.batchEnd, 0x73800005U) != sub.batchEnd) {
 		const bool safe = iclToGen12(sub);
+		syncRecordCursor(sub);
 		if (dump && sub.words > 16 && dumps++ < 3) {
 			logWords("vp9 batch", dumps, sub.batch, sub.words);
 			if (sub.record) logWords("vp9 record", dumps, sub.record, sub.length);
@@ -1334,11 +1379,13 @@ constexpr uintptr_t iclMfxVtable = 0x792428;
 // iCurrent +0x154, pData +0x160). Gen12 takes InterMbMaxSz 0xfff (DW6), as the
 // Gen12 driver programs it; the slice statistics (DW11 bit 31) and extended
 // rho-domain statistics (DW17) stream-outs stay off, as on the Gen12 path.
+uint32_t *avcImageBatch; // the second-level batch's CPU mapping (bring-up dumps)
 long mfxAvcImageGen12(void *self, uint8_t *buffer, uint8_t *batch, void *params) {
 	nyvaMfxSeen(self, buffer, batch, 17);
 	uint32_t *image = nullptr;
 	if (buffer) image = at<uint32_t *>(buffer, 0x150);
 	else if (batch && at<uint32_t *>(batch, 0x160)) image = at<uint32_t *>(batch, 0x160) + at<int32_t>(batch, 0x154) / 4;
+	if (batch) avcImageBatch = at<uint32_t *>(batch, 0x160);
 	const long result = reinterpret_cast<long (*)(void *, uint8_t *, uint8_t *, void *)>(nyvaMfxOriginal[17])(self, buffer, batch, params);
 	if (!result && image && image[0] == 0x71000013 && iclMain()) {
 		image[6] = (image[6] & 0xffff) | 0x0fff0000;

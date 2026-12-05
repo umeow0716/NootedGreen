@@ -17,6 +17,10 @@
 
 namespace NyvaAvcEnc {
 
+// Bring-up experiments (bits): 2 slice DW6/DW9 as the Gen12 path,
+// 4 VDENC_PIPE_MODE_SELECT DW1 as the Gen12 path.
+inline uint32_t experiment;
+
 struct Output {
 	uint32_t batch[1536];
 	size_t words = 0;
@@ -82,6 +86,7 @@ inline bool convert(const uint32_t *in, size_t words, const uint32_t *record, si
 	map[6] = 3, map[7] = 4, map[8] = 5;
 
 	bool pipeMode = false, mfxBuffers = false, vdencBuffers = false, walker = false, end = false;
+	size_t modeOut = 0, pbaOut = 0;
 	for (size_t i = 10; i < words;) {
 		const uint32_t h = in[i], n = commandLength(h);
 		const size_t at = w;
@@ -121,20 +126,26 @@ inline bool convert(const uint32_t *in, size_t words, const uint32_t *record, si
 			for (uint32_t k : attributes) out[at + k] = mocs(out[at + k]);
 			break;
 		}
-		case 0x70040008: // MFX_BSP_BUF_BASE_ADDR_STATE: BSD/MPC row store in the cache
+		case 0x70040008: // MFX_BSP_BUF_BASE_ADDR_STATE: BSD/MPC and MPR row stores in the cache
+			// (the driver leaves the MPR one at address 0, uncached)
 			copy();
-			out[at + 3] = mocs(out[at + 3]), out[at + 6] = mocs(out[at + 6]), out[at + 9] = mocs(out[at + 9]);
-			if (in[i + 3] & 0x1000) out[at + 1] = bsdMpc << 6, out[at + 2] = 0;
-			if (in[i + 6] & 0x1000) out[at + 4] = mpr << 6, out[at + 5] = 0;
+			out[at + 9] = mocs(out[at + 9]);
+			out[at + 1] = bsdMpc << 6, out[at + 2] = 0, out[at + 3] = 0x1000;
+			out[at + 4] = mpr << 6, out[at + 5] = 0, out[at + 6] = 0x1000;
 			break;
 		case 0x70800000: // VDENC_PIPE_MODE_SELECT 2 -> 6, prefetch as the Gen12 path;
 			// no frame statistics stream-out (the Gen12 path has it off)
-			put(0x70800004), put(in[i + 1] & ~(1U << 5)), put(0x002b030a), put(0x07000303), put(0), put(0);
-			pipeMode = true;
+			put(0x70800004), put(experiment & 4 ? 0x82 : in[i + 1] & ~(1U << 5)), put(0x002b030a), put(0x07000303), put(0), put(0);
+			pipeMode = true, modeOut = at;
+			break;
+		case 0x71030009: // MFX_AVC_SLICE_STATE
+			copy();
+			if (experiment & 2) out[at + 6] = (out[at + 6] & ~0xf0f01000U) | 0x60401000U, out[at + 9] &= ~0x70000000U;
 			break;
 		case 0x7084003c: // VDENC_PIPE_BUF_ADDR_STATE 62 -> 71
 			copy();
 			out[at] = 0x70840045;
+			pbaOut = at;
 			for (uint32_t k = 3; k <= 60; k += 3) out[at + k] = mocs(out[at + k]);
 			if (in[i + 18] & 0x1000) out[at + 16] = vdenc << 6, out[at + 17] = 0;
 			out[at + 61] = 0;
@@ -172,12 +183,35 @@ inline bool convert(const uint32_t *in, size_t words, const uint32_t *record, si
 		d[0] = (d[0] & ~(0xfffffU << 5)) | to << 5;
 		return true;
 	};
+	// MFX_PIPE_BUF_ADDR_STATE references (DW19..50) stay unbound, as on the
+	// Gen12 path: with VDEnc the PAK takes its reference pixels from VDEnc
+	// (FwdRef0..), and any bound slot faulted on Gen12 (memory CAT, I and P).
+	size_t mfxPba = 0;
+	for (size_t a = 10; a < words; a += commandLength(in[a]) ? commandLength(in[a]) : 1)
+		if (in[a] == 0x70020042) { mfxPba = a; break; }
 	for (size_t k = 3; k + 5 <= length && record[k] & 1; k += 5) {
 		const uint32_t *e = record + k, from = e[0] >> 5 & 0xfffff;
+		if (mfxPba && from >= mfxPba + 19 && from <= mfxPba + 49) {
+			out[map[from]] = 0, out[map[from] + 1] = 0;
+			continue;
+		}
 		if (from >= words || map[from] == ~0U || !emit(e, map[from])) { o.reason = "relocation"; return false; }
+		// The 4x downscaled reconstruction: this driver has the MFX write it
+		// (MFX_PIPE_BUF_ADDR_STATE DW62) and the next frame's VDEnc read it as
+		// DsFwdRef0/1. On Gen12 VDEnc writes it (VDENC_PIPE_BUF_ADDR_STATE DW52).
+		if (mfxPba && from == mfxPba + 62 && pbaOut && !emit(e, static_cast<uint32_t>(pbaOut + 52))) { o.reason = "relocation"; return false; }
 		for (uint32_t x = 0; x < extras; x++)
 			if (extra[x].from == from && !emit(e, extra[x].to)) { o.reason = "relocation"; return false; }
 	}
+	// VDEnc writes the 8x/4x downscaled reconstruction (VDENC_PIPE_BUF_ADDR_STATE
+	// DW49, DW52) unless VDENC_PIPE_MODE_SELECT DW1 bits 10/11 disable it; this
+	// driver gives it no buffers there, and the writes went to address 0 (CAT).
+	bool ds8 = false, ds4 = false;
+	for (size_t k = 0; k < entries; k++) {
+		const uint32_t to = r[3 + k * 5] >> 5 & 0xfffff;
+		ds8 |= to == pbaOut + 49, ds4 |= to == pbaOut + 52;
+	}
+	out[modeOut + 1] |= (ds8 ? 0 : 1U << 10) | (ds4 ? 0 : 1U << 11);
 	r[0] = record[0], r[1] = record[1], r[2] = record[2];
 	memset(r + 3 + entries * 5, 0, (length - 3 - entries * 5) * 4);
 	o.relocWords = length;

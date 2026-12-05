@@ -1339,6 +1339,29 @@ void vfIclNoteHungBatch(uint32_t id, uint64_t bb) {
 			break;
 		have += n;
 	}
+	// V408: a nyva-converted video batch (Gen12 prologue): the page-table
+	// state of every address it names (0x4xxxxxxx with a zero high dword).
+	if (root && have > 1 && b[0] == 0x0E800000) {
+		uint32_t checked = 0, missing = 0;
+		for (uint32_t k = 0, cmd = 0; k + 1 < have && b[k] != 0x05000000;) {
+			const uint32_t cl = iclCommandLength(b[k]);
+			if (!cl || k + cl > have)
+				break;
+			cmd = k;
+			for (uint32_t d = 1; d + 1 < cl; d++) {
+				const uint32_t lo = b[cmd + d];
+				if ((lo >> 28) != 4 || b[cmd + d + 1] != 0)
+					continue;
+				checked++;
+				const uint64_t leaf = vfPpgttLeaf(root, lo & ~0xFFFULL);
+				if (!(leaf & 1) && missing++ < 24)
+					SYSLOG("nyellow", "V408: id=%u batch %llx +%03x %08x dw%u -> %08x not mapped (pte %llx)", id,
+					       static_cast<unsigned long long>(bb), cmd * 4, b[cmd], d, lo, static_cast<unsigned long long>(leaf));
+			}
+			k += cl;
+		}
+		SYSLOG("nyellow", "V408: id=%u batch %llx: %u addresses, %u not mapped", id, static_cast<unsigned long long>(bb), checked, missing);
+	}
 	// V407: the last breadcrumb this context wrote; the hang is between that
 	// PIPE_CONTROL and the next one.
 	uint32_t slot[2] {}, from = 0, to = have;

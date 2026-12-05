@@ -148,6 +148,34 @@ inline bool convert(const uint32_t *in, size_t words, const uint32_t *token, siz
 			o.batch[k + 6] = (o.batch[k + 6] & 0xffffU) | 0x0fff0000U;
 			break;
 		}
+	// VDEnc writes the 8x/4x downscaled reconstruction (VDENC_PIPE_BUF_ADDR_STATE
+	// DW49, DW52) unless VDENC_PIPE_MODE_SELECT DW1 bits 10/11 disable it. Without
+	// buffers there the writes went to GPU address 0 (the host IOMMU's DMA write
+	// faults at address 0 during H.264 hardware encode).
+	size_t mode = 0, pba = 0;
+	for (size_t k = 0; k < o.words; k++) {
+		if (!mode && o.batch[k] == 0x70800004) mode = k;
+		if (!pba && o.batch[k] == 0x70840045) pba = k;
+	}
+	if (mode && pba) {
+		bool ds8 = false, ds4 = false;
+		for (size_t k = 0; k < o.count; k++) {
+			const uint32_t to = o.relocs[k].dw0 >> 5 & 0xfffff;
+			if ((o.relocs[k].dw0 >> 1 & 7) == kBind) continue;
+			ds8 |= to == pba + 49, ds4 |= to == pba + 52;
+		}
+		o.batch[mode + 1] |= (ds8 ? 0 : 1U << 10) | (ds4 ? 0 : 1U << 11);
+	}
+	// MFX_BSP_BUF_BASE_ADDR_STATE: the MPR row store (DW4-6) has no buffer either;
+	// put it in the internal cache at the Gen12 offset (256 x 64 bytes).
+	for (size_t k = 0; k + 6 < o.words; k++)
+		if (o.batch[k] == 0x70040008) {
+			bool mprBuffer = false;
+			for (size_t e = 0; e < o.count; e++)
+				mprBuffer |= (o.relocs[e].dw0 >> 1 & 7) != kBind && (o.relocs[e].dw0 >> 5 & 0xfffff) == k + 4;
+			if (!mprBuffer) o.batch[k + 4] = 256 << 6, o.batch[k + 5] = 0, o.batch[k + 6] = 0x1000;
+			break;
+		}
 	o.reason = "converted";
 	return true;
 }
