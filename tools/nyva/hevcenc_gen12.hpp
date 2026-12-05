@@ -90,7 +90,7 @@ inline bool convert(const uint32_t *in, size_t words, const uint32_t *record, si
 	static uint32_t map[2048]; // callers serialize
 	struct Extra { uint32_t from, to, tmpl; bool replace; };
 	Extra extra[16];
-	uint32_t extras = 0, drop[16], drops = 0, streamInAt = 0, tileAt = 0, hcpAt = 0, pbaAt = 0, pbaOut = 0;
+	uint32_t extras = 0, drop[24], drops = 0, streamInAt = 0, tileAt = 0, hcpAt = 0, pbaAt = 0, pbaOut = 0;
 	uint32_t *out = o.batch;
 	size_t w = 0;
 	constexpr size_t cap = sizeof(o.batch) / 4;
@@ -154,7 +154,11 @@ inline bool convert(const uint32_t *in, size_t words, const uint32_t *record, si
 			out[at + 13] = dat << 6, out[at + 14] = 0, out[at + 15] = 0x1000;
 			out[at + 22] = sao << 6, out[at + 23] = 0, out[at + 24] = 0x1000;
 			out[at + 95] = hsao << 6, out[at + 96] = 0, out[at + 97] = 0x1000;
-			drop[drops++] = static_cast<uint32_t>(i + 95);
+			// The driver's own row-store buffers (it allocates the deblocking,
+			// metadata and SAO line ones above 2048 wide, where Gen11 has no
+			// cache for them) are not bound: their relocations would write a
+			// memory address over the cache offset.
+			for (uint32_t k : {4U, 13U, 22U, 95U}) drop[drops++] = static_cast<uint32_t>(i + k);
 			hcpBuffers = true;
 			break;
 		}

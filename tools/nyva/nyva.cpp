@@ -1055,6 +1055,18 @@ void hevcDecodeToGen12(const Submission &sub) {
 		p[13] = 0, p[14] = 0, p[15] = 0x1000;                          // metadata line
 		p[22] = 1280 * 64, p[23] = 0, p[24] = 0x1000;                  // SAO line
 		p[95] = (large ? 1792 : 2048) * 64, p[96] = 0, p[97] = 0x1000; // SAO row store
+		// Above 2048 wide the driver allocates row-store buffers (Gen11 has no
+		// cache for them there) and relocates them into these dwords, which
+		// wrote a memory address over the cache offset (corrupt pictures from
+		// 2048 wide up). Gen12 caches them up to 4096 wide: those relocations go.
+		uint32_t kept = 3;
+		for (uint32_t k = 3; k + 5 <= sub.length && sub.record[k] & 1; k += 5) {
+			const uint32_t to = sub.record[k] >> 5 & 0xfffff;
+			if (to == pba + 4 || to == pba + 13 || to == pba + 22 || to == pba + 95) continue;
+			if (kept != k) memmove(&sub.record[kept], &sub.record[k], 5 * 4);
+			kept += 5;
+		}
+		for (uint32_t k = kept; k + 5 <= sub.length && sub.record[k] & 1; k += 5) memset(&sub.record[k], 0, 5 * 4);
 		*status = (*status & ~(0xfffffu << 5)) | 3 << 5;
 		const uint32_t prologue[10] = {0x0e800000, 0x03000100, 0x10400002, b[6], b[7], b[8], 0, 0, 0, 0};
 		memcpy(b, prologue, sizeof(prologue));

@@ -186,15 +186,24 @@ inline bool convert(const uint32_t *in, size_t words, const uint32_t *record, si
 	// MFX_PIPE_BUF_ADDR_STATE references (DW19..50) stay unbound, as on the
 	// Gen12 path: with VDEnc the PAK takes its reference pixels from VDEnc
 	// (FwdRef0..), and any bound slot faulted on Gen12 (memory CAT, I and P).
-	size_t mfxPba = 0;
-	for (size_t a = 10; a < words; a += commandLength(in[a]) ? commandLength(in[a]) : 1)
-		if (in[a] == 0x70020042) { mfxPba = a; break; }
+	size_t mfxPba = 0, bsp = 0;
+	for (size_t a = 10; a < words; a += commandLength(in[a]) ? commandLength(in[a]) : 1) {
+		if (in[a] == 0x70020042 && !mfxPba) mfxPba = a;
+		if (in[a] == 0x70040008 && !bsp) bsp = a;
+	}
 	for (size_t k = 3; k + 5 <= length && record[k] & 1; k += 5) {
 		const uint32_t *e = record + k, from = e[0] >> 5 & 0xfffff;
 		if (mfxPba && from >= mfxPba + 19 && from <= mfxPba + 49) {
 			out[map[from]] = 0, out[map[from] + 1] = 0;
 			continue;
 		}
+		// Row stores this converter puts in the cache (MFX intra and
+		// deblocking, BSD/MPC and MPR): the driver's own buffers, which it
+		// allocates for some picture sizes (2560 wide: the deblocking one), are
+		// not bound; their relocations would write a memory address over the
+		// cache offset.
+		if ((mfxPba && (from == mfxPba + 13 || from == mfxPba + 16)) || (bsp && (from == bsp + 1 || from == bsp + 4)))
+			continue;
 		if (from >= words || map[from] == ~0U || !emit(e, map[from])) { o.reason = "relocation"; return false; }
 		// The 4x downscaled reconstruction: this driver has the MFX write it
 		// (MFX_PIPE_BUF_ADDR_STATE DW62) and the next frame's VDEnc read it as
