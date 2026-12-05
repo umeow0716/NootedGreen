@@ -69,8 +69,9 @@ User-space pieces built from this repo:
   `build.sh` builds them on macOS with Intel's IGA library).
 - `NYShim` (TGL stack): replaces `impostor.dylib` in the TGL Metal driver bundle
   (`NYShim/install.sh`).
-- `tools/nyva`: VideoToolbox front end plus patched TGL VA driver, installed as
-  `/Library/GPUBundles/NootedYellowTGLMediaAdapter.bundle` (`tools/nyva/install.sh [donor VA driver binary]`).
+- `tools/nyva`: VideoToolbox front end for Tahoe's ICL VA driver (plus, optionally,
+  a patched TGL VA driver), installed as
+  `/Library/GPUBundles/NootedYellowTGLMediaAdapter.bundle` (`tools/nyva/install.sh [TGL VA driver binary]`).
 
 ## Installing (ICL stack)
 
@@ -82,10 +83,13 @@ Releases ship the kext and the two ICL front bundles. On the guest:
 2. Copy `NootedYellowICLMTLDriver.bundle` and `NootedYellowICLGLDriver.bundle`
    to `/Library/GPUBundles` (`sudo cp -R ... /Library/GPUBundles/`).
 3. Optional, for hardware video: build and install the media adapter on the
-   guest with `sudo tools/nyva/install.sh <AppleIntelTGLGraphicsVADriver>`,
-   where the argument is the Tiger Lake VA driver binary from an older macOS
-   release (not included). Without it VideoToolbox decodes and encodes in
-   software; drop `-nymediaadapter` in that case.
+   guest with `sudo tools/nyva/install.sh` (needs the Command Line Tools). It
+   runs Tahoe's own Ice Lake VA driver, so nothing else is needed: H.264
+   decode and encode (I/P frames, no B frames), HEVC 8/10-bit decode and
+   encode, VP9 decode. Without it VideoToolbox decodes and encodes in software;
+   drop `-nymediaadapter` in that case. The older Tiger Lake VA driver path is
+   still there as a fallback: pass that driver's binary from an older macOS
+   release (not included) to `install.sh` and create `/Users/Shared/nyva-tgl`.
 4. Reboot. System Information should list the GPU with Metal 3, and
    `sudo dmesg | grep nyellow` shows the kext's log.
 
