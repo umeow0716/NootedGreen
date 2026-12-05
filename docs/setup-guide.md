@@ -217,3 +217,65 @@ If the client waits for the host, check that it can open `/dev/kvmfr0`, the
 guest loaded IVSHMEM, and the capture process is running in the logged-in
 session with screen recording permission. If SPICE works but Metal is absent,
 check VF assignment and the NootedYellow boot log first.
+
+## 6. Start Looking Glass automatically when the VM boots
+
+Once video and input work in step 5, you can set up the guest so that starting
+it in virt-manager is enough to connect from Looking Glass. macOS signs in to
+the selected account during boot, and a LaunchAgent starts
+`looking-glass-host` as soon as that account's desktop session opens.
+
+1. In macOS, open **System Settings > Users & Groups**. Set
+   **Automatically log in as** to the guest account you want to use and
+   enter its password when prompted. The VM will boot to that account's
+   unlocked desktop. If automatic login is unavailable, for example when
+   FileVault is enabled, keep using SPICE for the initial sign-in.
+   [Apple's automatic login instructions](https://support.apple.com/en-us/102316)
+2. From the `lg-macos` checkout inside the guest, install the host binary
+   you built in step 5 to a fixed path. Run that installed copy once from
+   the guest desktop. In **System Settings > Privacy & Security > Screen &
+   System Audio Recording**, grant screen recording permission if prompted
+   and confirm that Looking Glass can display the desktop. Stop the
+   manually started process before loading the LaunchAgent.
+
+   ```sh
+   sudo mkdir -p /usr/local/bin
+   sudo install -m 755 build/host/looking-glass-host /usr/local/bin/looking-glass-host
+   /usr/local/bin/looking-glass-host
+   ```
+
+3. In a terminal in the guest desktop, create and load a per-user
+   LaunchAgent. If you already installed `io.looking-glass.host` using
+   `lg-macos`'s `install-host.sh`, use that existing LaunchAgent and skip
+   the creation and bootstrap commands below.
+
+   ```sh
+   mkdir -p "$HOME/Library/LaunchAgents"
+   agent="$HOME/Library/LaunchAgents/io.looking-glass.host.plist"
+   cat > "$agent" <<'PLIST'
+   <?xml version="1.0" encoding="UTF-8"?>
+   <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+   <plist version="1.0">
+   <dict>
+     <key>Label</key>
+     <string>io.looking-glass.host</string>
+     <key>ProgramArguments</key>
+     <array>
+       <string>/usr/local/bin/looking-glass-host</string>
+     </array>
+     <key>LimitLoadToSessionType</key>
+     <string>Aqua</string>
+     <key>RunAtLoad</key>
+     <true/>
+   </dict>
+   </plist>
+   PLIST
+   plutil -lint "$agent"
+   launchctl bootstrap "gui/$(id -u)" "$agent"
+   ```
+
+4. Check the service with
+   `launchctl print "gui/$(id -u)/io.looking-glass.host"`. The next time
+   you start the VM from virt-manager, open the Linux Looking Glass client
+   as in step 5. It may show a waiting screen until macOS opens the desktop
+   and the host starts sending frames.
