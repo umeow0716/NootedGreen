@@ -13,8 +13,9 @@ clang++ -std=c++17 -O2 -bundle -Wno-vla-cxx-extension -I ../../NootedYellow -I .
 	-framework CoreFoundation -o "$work/nyva"
 donor=
 [ -f "$driver" ] && /usr/bin/python3 patch-vadriver.py "$driver" "$work/driver" && donor=1
-mkdir -p "$bundle/Contents/MacOS"
-cat > "$bundle/Contents/Info.plist" <<PLIST
+stage=$work/NootedYellowTGLMediaAdapter.bundle
+mkdir -p "$stage/Contents/MacOS"
+cat > "$stage/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
@@ -24,19 +25,20 @@ cat > "$bundle/Contents/Info.plist" <<PLIST
   <key>CFBundlePackageType</key><string>BNDL</string>
 </dict></plist>
 PLIST
-install -m 755 "$work/nyva" "$bundle/Contents/MacOS/NootedYellowTGLMediaAdapter"
+install -m 755 "$work/nyva" "$stage/Contents/MacOS/NootedYellowTGLMediaAdapter"
+codesign -f -s - "$stage/Contents/MacOS/NootedYellowTGLMediaAdapter"
 if [ -n "$donor" ]; then
-	install -m 755 "$work/driver" "$bundle/Contents/MacOS/AppleIntelTGLGraphicsVADriver"
-	codesign -f -s - "$bundle/Contents/MacOS/AppleIntelTGLGraphicsVADriver"
+	install -m 755 "$work/driver" "$stage/Contents/MacOS/AppleIntelTGLGraphicsVADriver"
+	codesign -f -s - "$stage/Contents/MacOS/AppleIntelTGLGraphicsVADriver"
 else
-	rm -f "$bundle/Contents/MacOS/AppleIntelTGLGraphicsVADriver"
 	echo "no TGL donor VA driver: ICL personality only"
 fi
 if ls kernels/*.gen12 >/dev/null 2>&1; then
-	mkdir -p "$bundle/Contents/Resources"
-	install -m 644 kernels/*.gen12 "$bundle/Contents/Resources/"
+	mkdir -p "$stage/Contents/Resources"
+	install -m 644 kernels/*.gen12 "$stage/Contents/Resources/"
 fi
-codesign -f -s - "$bundle"
+# The adapter's code goes to /usr/local/lib/NootedYellow (see install-bundle.sh).
+../install-bundle.sh "$stage"
 # AppleGVAHEVCEncoder loads the VA driver its IOGVACodec names (Gen11) from /Library/GPUBundles first: point that name at the adapter.
 alias=/Library/GPUBundles/AppleIntelICLGraphicsVADriver.bundle
 rm -rf "$alias"

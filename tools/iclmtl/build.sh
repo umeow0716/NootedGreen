@@ -27,8 +27,5 @@ bundle NootedYellowICLMTLDriver Info.plist -fobjc-arc nymtl.mm -framework Founda
 bundle NootedYellowICLGLDriver Info-gl.plist nygl.mm
 
 [ "${1:-}" = --no-install ] && exit 0
-for b in NootedYellowICLMTLDriver NootedYellowICLGLDriver; do
-	sudo rm -rf /Library/GPUBundles/$b.bundle
-	sudo cp -R $OUT/$b.bundle /Library/GPUBundles/
-done
+sudo ../install-bundle.sh $OUT/NootedYellowICLMTLDriver.bundle $OUT/NootedYellowICLGLDriver.bundle
 echo installed

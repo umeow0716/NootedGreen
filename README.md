@@ -35,7 +35,7 @@ Working on macOS Tahoe 26.7 (`25G229`), 26.7.2 (`25G332`) and 26.7.3 (`25G342`):
 - Safari decodes H.264 and HEVC on the GPU (same VideoToolbox front)
 - MPS, MPSGraph and Core ML on the GPU (ML Program models; NeuralNetwork
   models and Vision once the process uses Metal)
-- ScreenCaptureKit capture
+- ScreenCaptureKit capture and screen recording (QuickTime, Shift-Cmd-5)
 - Safari WebGL/WebGL2 and WebGPU (ICL stack). Tahoe's WebGPU refuses
   any VM unless enabled once: `defaults write -g WebKitAllowWebGPUOnVMs -bool YES`
 
@@ -80,8 +80,13 @@ Releases ship the kext and the two ICL front bundles. On the guest:
 1. Add `Lilu.kext` and `NootedYellow.kext` to OpenCore (`EFI/OC/Kexts` and
    `Kernel/Add`, Lilu first) and set the boot args below
    (`-nyicl nysched=4 -nymediaadapter`).
-2. Copy `NootedYellowICLMTLDriver.bundle` and `NootedYellowICLGLDriver.bundle`
-   to `/Library/GPUBundles` (`sudo cp -R ... /Library/GPUBundles/`).
+2. Install `NootedYellowICLMTLDriver.bundle` and `NootedYellowICLGLDriver.bundle`
+   with `sudo tools/install-bundle.sh NootedYellowICLMTLDriver.bundle
+   NootedYellowICLGLDriver.bundle`. It puts them in `/Library/GPUBundles` and
+   their code in `/usr/local/lib/NootedYellow`: sandboxed system daemons may
+   not load code from `/Library/GPUBundles`, and without it screen recording
+   (`replayd`) has no Metal and records a green picture. Bundles copied with
+   `cp -R` by older instructions should be reinstalled this way.
 3. Optional, for hardware video: build and install the media adapter on the
    guest with `sudo tools/nyva/install.sh` (needs the Command Line Tools). It
    runs Tahoe's own Ice Lake VA driver, so nothing else is needed: H.264
