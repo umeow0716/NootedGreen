@@ -10,6 +10,9 @@ whose VF is passed to a QEMU/KVM guest by a Linux host running
 [i915-sriov-dkms](https://github.com/strongtz/i915-sriov-dkms). Other Xe-LP
 GPUs may work but have not been tried.
 
+[Setup guide](docs/setup-guide.md) for the Linux host, Looking Glass, and
+the macOS guest.
+
 ## Status
 
 Working on macOS Tahoe 26.7 (`25G229`), 26.7.2 (`25G332`) and 26.7.3 (`25G342`):
@@ -51,8 +54,8 @@ Known issues:
 - macOS Tahoe (tested `25G229`, `25G332`, `25G342`)
 - [Lilu](https://github.com/acidanthera/Lilu) 1.7.2 or newer
 - ICL stack: nothing beyond macOS itself for Metal and OpenGL (the ICL kext and
-  bundles ship with Tahoe). Video needs the Tiger Lake VA driver binary below,
-  which `tools/nyva` patches.
+  bundles ship with Tahoe). The optional `tools/nyva` media adapter uses
+  Tahoe's Ice Lake VA driver by default.
 - TGL stack (experimental): Tiger Lake kexts and user-space bundles from an
   older macOS release, installed in `/Library/Extensions` (not included):
   `AppleIntelTGLGraphics.kext`, `AppleIntelTGLGraphicsMTLDriver.bundle`,
