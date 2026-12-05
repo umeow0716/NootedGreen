@@ -179,10 +179,20 @@ VF should use `vfio-pci` and the PF should still use `i915`.
 
 ## 5. Install NootedYellow and start Looking Glass
 
+Choose a version from [NootedYellow Releases](https://github.com/umeow0716/NootedYellow/releases)
+and use the downloads and source from that same release.
+
+| Download | Where it is used |
+| --- | --- |
+| `NootedYellow-<version>-kext.zip` | Extract `NootedYellow.kext` and add it to OpenCore in step 1. Get Lilu separately from [Lilu Releases](https://github.com/acidanthera/Lilu/releases). |
+| `NootedYellow-<version>-ICL-bundles.zip` | Extract the Metal and OpenGL bundles and give both paths to `tools/install-bundle.sh` in step 2. |
+| Source code for the release tag | Use this checkout or extracted source archive inside macOS. It supplies `tools/install-bundle.sh` and `tools/nyva/install.sh`. The media adapter is built in the guest in step 3. |
+| `SHA256SUMS` | Verify the downloaded kext and bundle archives. On Linux, run `sha256sum -c SHA256SUMS` from the directory containing both ZIP files and the checksum file. |
+
 1. Inside the guest, add Lilu and NootedYellow to `EFI/OC/Kexts` and
    `Kernel/Add`, with Lilu first. Use `-nyicl nysched=4` in OpenCore's
    boot arguments.
-2. From the NootedYellow checkout, install the release's two ICL bundles.
+2. From the NootedYellow release source directory, install the release's two ICL bundles.
    Supply their actual paths.
 
    ```sh
@@ -191,7 +201,7 @@ VF should use `vfio-pci` and the PF should still use `i915`.
    ```
 
 3. For hardware video, install the Command Line Tools, run
-   `sudo tools/nyva/install.sh` from the same checkout, and add
+   `sudo tools/nyva/install.sh` from the same source directory, and add
    `-nymediaadapter` to the boot arguments. The default media adapter uses
    Tahoe's Ice Lake VA driver. See the [ICL installation instructions](../README.md#installing-icl-stack).
 4. Reboot. In **System Information > Graphics/Displays**, check for Metal
