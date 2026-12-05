@@ -886,7 +886,9 @@ void classifyMpsDevice(const mach_header *, intptr_t) {
 // false makes it encode I and P pictures only, as on Macs listed with it.
 // nyva runs H.264 encode on Tahoe's ICL VA driver, whose Gen11 VDEnc code
 // rejects B pictures (CodechalVdencAvcStateG11::SetPictureStructs), so the
-// encoder failed at the first B picture. "hweBGRA" false likewise: with it the
+// encoder failed at the first B picture. Gen12 VDEnc cannot encode them either:
+// Intel's driver reports no H.264 list 1 reference for VDEnc before Xe-LPM+
+// (Meteor Lake); with the driver's checks bypassed, a B picture hung VDEnc. "hweBGRA" false likewise: with it the
 // driver converts BGRA input with its VPHAL media kernels (Gen11 ISA, which the
 // kext drops), and their completion events never signal (the encoder stops
 // after 32 frames). Answer false for these keys through
