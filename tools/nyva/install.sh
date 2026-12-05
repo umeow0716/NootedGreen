@@ -1,14 +1,18 @@
 #!/bin/sh
-# Build the Tahoe VA front (nyva) and install it with the patched TGL VA driver
-# as the accelerator's video bundle (run on the guest as root).
+# Build the Tahoe VA front (nyva) and install it as the accelerator's video
+# bundle (run on the guest as root). On the ICL personality nyva runs Tahoe's own
+# ICL VA driver and needs nothing else; the TGL personality also needs the
+# patched TGL VA driver, made from a donor copy when one is given or found.
 set -eu
 cd "$(dirname "$0")"
 work=$(mktemp -d)
-# Donor VA driver binary; macOS updates delete the copy in /Library/Extensions.
+# Donor VA driver binary (TGL personality only); macOS updates delete the copy in /Library/Extensions.
 driver=${1:-/Library/Extensions/AppleIntelTGLGraphicsVADriver.bundle/Contents/MacOS/AppleIntelTGLGraphicsVADriver}
 bundle=/Library/GPUBundles/NootedYellowTGLMediaAdapter.bundle
-clang++ -std=c++17 -O2 -bundle -Wno-vla-cxx-extension -I ../../NootedYellow -I . nyva.cpp -framework IOSurface -o "$work/nyva"
-/usr/bin/python3 patch-vadriver.py "$driver" "$work/driver"
+clang++ -std=c++17 -O2 -bundle -Wno-vla-cxx-extension -I ../../NootedYellow -I . nyva.cpp -framework IOSurface -framework IOKit \
+	-framework CoreFoundation -o "$work/nyva"
+donor=
+[ -f "$driver" ] && /usr/bin/python3 patch-vadriver.py "$driver" "$work/driver" && donor=1
 mkdir -p "$bundle/Contents/MacOS"
 cat > "$bundle/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -21,12 +25,16 @@ cat > "$bundle/Contents/Info.plist" <<PLIST
 </dict></plist>
 PLIST
 install -m 755 "$work/nyva" "$bundle/Contents/MacOS/NootedYellowTGLMediaAdapter"
-install -m 755 "$work/driver" "$bundle/Contents/MacOS/AppleIntelTGLGraphicsVADriver"
+if [ -n "$donor" ]; then
+	install -m 755 "$work/driver" "$bundle/Contents/MacOS/AppleIntelTGLGraphicsVADriver"
+	codesign -f -s - "$bundle/Contents/MacOS/AppleIntelTGLGraphicsVADriver"
+else
+	echo "no TGL donor VA driver: ICL personality only"
+fi
 if ls kernels/*.gen12 >/dev/null 2>&1; then
 	mkdir -p "$bundle/Contents/Resources"
 	install -m 644 kernels/*.gen12 "$bundle/Contents/Resources/"
 fi
-codesign -f -s - "$bundle/Contents/MacOS/AppleIntelTGLGraphicsVADriver"
 codesign -f -s - "$bundle"
 # AppleGVAHEVCEncoder loads the VA driver its IOGVACodec names (Gen11) from /Library/GPUBundles first: point that name at the adapter.
 alias=/Library/GPUBundles/AppleIntelICLGraphicsVADriver.bundle
@@ -34,6 +42,6 @@ rm -rf "$alias"
 mkdir -p "$alias/Contents/MacOS"
 cp "$bundle/Contents/Info.plist" "$alias/Contents/Info.plist"
 ln -s "$bundle/Contents/MacOS/NootedYellowTGLMediaAdapter" "$alias/Contents/MacOS/AppleIntelICLGraphicsVADriver"
-ln -s "$bundle/Contents/MacOS/AppleIntelTGLGraphicsVADriver" "$alias/Contents/MacOS/AppleIntelTGLGraphicsVADriver"
+[ -n "$donor" ] && ln -s "$bundle/Contents/MacOS/AppleIntelTGLGraphicsVADriver" "$alias/Contents/MacOS/AppleIntelTGLGraphicsVADriver"
 [ -d "$bundle/Contents/Resources" ] && ln -s "$bundle/Contents/Resources" "$alias/Contents/Resources"
 rm -rf "$work"

@@ -8,6 +8,7 @@
 // Gen12 translation of the Gen11 kernel heap.
 #include "ny_g11to12.hpp"
 #include <algorithm>
+#include <CoreFoundation/CoreFoundation.h>
 #include <dlfcn.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
@@ -880,6 +881,60 @@ void classifyMpsDevice(const mach_header *, intptr_t) {
 	os_log(gLog, "nymtl: MPS uses the Ice Lake device class");
 }
 
+// AppleGVA's H.264 encoder takes per-model switches from its Info.plist
+// ("System Support", read with CFDictionaryGetValue); "allowFrameReordering"
+// false makes it encode I and P pictures only, as on Macs listed with it.
+// nyva runs H.264 encode on Tahoe's ICL VA driver, whose Gen11 VDEnc code
+// rejects B pictures (CodechalVdencAvcStateG11::SetPictureStructs), so the
+// encoder failed at the first B picture. "hweBGRA" false likewise: with it the
+// driver converts BGRA input with its VPHAL media kernels (Gen11 ISA, which the
+// kext drops), and their completion events never signal (the encoder stops
+// after 32 frames). Answer false for these keys through
+// AppleGVA's own import only (nyva's /Users/Shared/nyva-tgl turns it off).
+using DictionaryGet = const void *(*)(CFDictionaryRef, const void *);
+DictionaryGet gDictionaryGet;
+const void *gvaDictionaryGet(CFDictionaryRef dictionary, const void *key) {
+	if (key && CFGetTypeID(key) == CFStringGetTypeID() &&
+	    (CFEqual(static_cast<CFStringRef>(key), CFSTR("allowFrameReordering")) || CFEqual(static_cast<CFStringRef>(key), CFSTR("hweBGRA"))))
+		return kCFBooleanFalse;
+	return gDictionaryGet(dictionary, key);
+}
+void noGvaFrameReordering(const mach_header *mh) {
+	if (access("/Users/Shared/nyva-tgl", F_OK) == 0)
+		return;
+	void *get = dlsym(RTLD_DEFAULT, "CFDictionaryGetValue");
+	unsigned long stubsSize = 0;
+	auto *stubs = getsectiondata(reinterpret_cast<const mach_header_64 *>(mh), "__TEXT", "__stubs", &stubsSize);
+	for (unsigned long i = 0; get && stubs && i + 6 <= stubsSize; i += 6) {
+		if (stubs[i] != 0xFF || stubs[i + 1] != 0x25)
+			continue;
+		int32_t rel;
+		memcpy(&rel, stubs + i + 2, 4);
+		auto **slot = reinterpret_cast<void **>(stubs + i + 6 + rel);
+		if (*slot != get)
+			continue;
+		mach_vm_address_t region = reinterpret_cast<mach_vm_address_t>(slot);
+		mach_vm_size_t regionSize = 0;
+		vm_region_basic_info_data_64_t basic {};
+		mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+		mach_port_t object = MACH_PORT_NULL;
+		if (mach_vm_region(mach_task_self(), &region, &regionSize, VM_REGION_BASIC_INFO_64,
+			reinterpret_cast<vm_region_info_t>(&basic), &count, &object))
+			basic.protection = VM_PROT_READ;
+		const mach_vm_address_t page = reinterpret_cast<mach_vm_address_t>(slot) & ~mach_vm_address_t(0xFFF);
+		if (mach_vm_protect(mach_task_self(), page, 0x1000, 0, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY)) {
+			os_log_error(gLog, "nymtl: cannot unprotect AppleGVA's CFDictionaryGetValue slot; H.264 B frames stay on");
+			return;
+		}
+		gDictionaryGet = reinterpret_cast<DictionaryGet>(get);
+		*slot = reinterpret_cast<void *>(&gvaDictionaryGet);
+		mach_vm_protect(mach_task_self(), page, 0x1000, 0, basic.protection);
+		os_log(gLog, "nymtl: AppleGVA H.264 encode without frame reordering");
+		return;
+	}
+	os_log_error(gLog, "nymtl: AppleGVA CFDictionaryGetValue stub missing; H.264 B frames stay on");
+}
+
 // Espresso (Core ML NeuralNetwork models, Vision) moves every network to the
 // CPU when kern.hv_vmm_present is set: "VM detected: Adjusted requested
 // context ... (eng=0 dev=-1)". The VM has a real GPU. Its two cached checks
@@ -937,6 +992,8 @@ void imageAdded(const mach_header *mh, intptr_t slide) {
 		classifyMpsDevice(mh, slide);
 	else if (strstr(info.dli_fname, "/Espresso.framework/"))
 		unflagEspressoVm(mh);
+	else if (strstr(info.dli_fname, "/AppleGVA.framework/"))
+		noGvaFrameReordering(mh);
 }
 } // namespace
 

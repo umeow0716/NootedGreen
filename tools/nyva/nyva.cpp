@@ -15,6 +15,8 @@
 #include <mach/mach.h>
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
+#include <CoreFoundation/CoreFoundation.h>
+#include <IOKit/IOKitLib.h>
 #include <IOSurface/IOSurface.h>
 #include <malloc/malloc.h>
 #include <algorithm>
@@ -832,8 +834,22 @@ bool iclToGen12(const Submission &sub) {
 
 // The ICL VA driver as the only driver (/Users/Shared/nyva-iclmain while it is
 // brought up): every session runs on it, no TGL driver.
+// Tahoe's ICL VA driver is the media driver whenever the accelerator runs the
+// ICL personality (its Metal plugin is NootedYellow's ICL front);
+// /Users/Shared/nyva-tgl keeps the TGL VA driver there for comparison.
 bool iclMain() {
-	static const bool main = access("/Users/Shared/nyva-iclmain", F_OK) == 0;
+	static const bool main = [] {
+		if (access("/Users/Shared/nyva-tgl", F_OK) == 0) return false;
+		bool icl = false;
+		const io_service_t accelerator = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IntelAccelerator"));
+		if (!accelerator) return false;
+		if (auto name = static_cast<CFStringRef>(IORegistryEntryCreateCFProperty(accelerator, CFSTR("MetalPluginName"), kCFAllocatorDefault, 0))) {
+			icl = CFGetTypeID(name) == CFStringGetTypeID() && CFStringFind(name, CFSTR("ICL"), 0).location != kCFNotFound;
+			CFRelease(name);
+		}
+		IOObjectRelease(accelerator);
+		return icl;
+	}();
 	return main;
 }
 
@@ -1771,9 +1787,8 @@ int AVD_CreateAVDAccelerator(void **accelerator, const void *input, void *metada
 		if (logs++ < 2) syslog(LOG_NOTICE, "nyva: session on the ICL VA driver");
 		return 0;
 	}
-	if (!load()) return 7;
 	if (hevcEncoderClient()) {
-		static const bool icl = loadIcl() &&
+		static const bool icl = appleGvaTested() && loadIcl() &&
 			at<void *>(reinterpret_cast<uint8_t *>(iclBase), iclSubmitSlot) == dlsym(RTLD_DEFAULT, "IOAccelVideoContextSubmitDataBuffers") &&
 			at<void *>(reinterpret_cast<uint8_t *>(iclBase), iclSetUsedSlot) == dlsym(RTLD_DEFAULT, "IOAccelVideoContextSetDataBufferClassUsedBytes") &&
 			replacePointer<SetUsedBytes>(iclSetUsedSlot, encSetUsed, iclSetUsed, iclBase) &&
@@ -1794,6 +1809,7 @@ int AVD_CreateAVDAccelerator(void **accelerator, const void *input, void *metada
 		syslog(LOG_NOTICE, "nyva: HEVC encoder on the ICL VA driver (%d)", result);
 		return result;
 	}
+	if (!load()) return 7;
 	int result = driverCreate(accelerator, input, metadata);
 	if (result || !*accelerator) return result;
 	auto *table = static_cast<uint8_t *>(*accelerator);
@@ -1861,8 +1877,8 @@ int AVD_CreateAVDAccelerator(void **accelerator, const void *input, void *metada
 extern "C" __attribute__((visibility("default")))
 int AVD_DestroyAVDAccelerator(void *accelerator) {
 	if (iclMain() && !hevcEncoderClient()) return iclDestroy(accelerator);
-	if (!load()) return 5;
 	if (hevcEncoderClient()) return iclDestroy(accelerator);
+	if (!load()) return 5;
 	void *description = nullptr, *twin = nullptr;
 	{
 		std::lock_guard<std::mutex> guard(lock);
